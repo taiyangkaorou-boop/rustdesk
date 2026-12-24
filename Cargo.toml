@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/protocol",
+    "crates/capture",
+    "crates/codec",
+    "crates/transport",
+    "crates/input",
+    "crates/render",
+    "crates/audio",
+    "bins/host",
+    "bins/client",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace.dependencies]
+protocol = { path = "crates/protocol" }
+capture = { path = "crates/capture" }
+codec = { path = "crates/codec" }
+transport = { path = "crates/transport" }
+input = { path = "crates/input" }
+render = { path = "crates/render" }
+audio = { path = "crates/audio" }
+
+anyhow = "1.0.105"
+bytes = "1.12.2"
+thiserror = "2.0.21"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "ansi", "env-filter"] }
+windows = { version = "0.62.2", default-features = false }
+windows-core = "0.62.2"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+raw-window-handle = "0.6.2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "warn"
+todo = "deny"
+unimplemented = "deny"
+too_many_lines = "warn"
+too_many_arguments = "warn"
+cognitive_complexity = "warn"

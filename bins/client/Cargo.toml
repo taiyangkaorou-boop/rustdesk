@@ -1,0 +1,36 @@
+[package]
+name = "client"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+capture = { workspace = true }
+codec = { workspace = true }
+input = { workspace = true }
+protocol = { workspace = true }
+render = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+transport = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D10",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Com",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+] }
+windows-core = { workspace = true }
+
+[lints]
+workspace = true

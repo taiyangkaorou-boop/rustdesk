@@ -1,0 +1,25 @@
+# Build outputs and debug symbols
+/target/
+*.pdb
+*.exe
+*.dll
+
+# Local IDE / editor configuration
+.vscode/
+.idea/
+*.user
+*.suo
+
+# Secrets and credentials
+*.key
+*.pem
+*.pfx
+.env
+.env.*
+
+# Large binary captures and dumps
+*.dmp
+*.mp4
+*.yuv
+*.h264
+*.h265
