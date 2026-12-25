@@ -1,11 +1,40 @@
 //! DPI-independent coordinate mapping and remote input injection abstractions.
 //!
-//! Windows `SendInput` + hardware ScanCode injection will be implemented in milestone M3.
+//! Exposes pure coordinate normalization, held-key tracking for stuck-modifier safety, and
+//! Windows `SendInput` + hardware ScanCode injection.
+//!
+//! # Examples
+//! ```
+//! use input::{
+//!     ClientViewport, ViewportRect, VirtualDesktopRect,
+//!     map_norm_to_virtual_desktop_abs, normalize_client_coords,
+//! };
+//!
+//! let vp = ClientViewport { x: 0.0, y: 0.0, width: 1000.0, height: 500.0 };
+//! let (x_norm, y_norm) = normalize_client_coords(500.0, 250.0, vp)?;
+//! let monitor = ViewportRect { left: 0, top: 0, width: 1920, height: 1080 };
+//! let desktop = VirtualDesktopRect { left: 0, top: 0, width: 1920, height: 1080 };
+//! let (abs_x, abs_y) = map_norm_to_virtual_desktop_abs(x_norm, y_norm, monitor, desktop)?;
+//! assert!((abs_x - 32_768).abs() <= 40);
+//! assert!((abs_y - 32_768).abs() <= 60);
+//! # Ok::<(), input::InputError>(())
+//! ```
 
 mod error;
+mod mapping;
+mod tracker;
+#[cfg(target_os = "windows")]
+mod win32;
 
 pub use error::InputError;
+pub use mapping::{
+    ClientViewport, VirtualDesktopRect, map_norm_to_monitor_pixel, map_norm_to_virtual_desktop_abs,
+    normalize_client_coords, split_windows_scancode,
+};
 use protocol::InputEvent;
+pub use tracker::{HeldKey, InputStateTracker};
+#[cfg(target_os = "windows")]
+pub use win32::Win32InputInjector;
 
 /// Physical-pixel rectangle describing a target monitor or video viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

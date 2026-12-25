@@ -33,45 +33,6 @@ impl Default for LoopbackOptions {
     }
 }
 
-/// Parses lightweight command-line flags without pulling in an extra CLI crate.
-#[must_use]
-pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> LoopbackOptions {
-    let mut opts = LoopbackOptions::default();
-    let mut iter = args.into_iter().skip(1);
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--loopback" => opts.enabled = true,
-            "--vsync" => opts.present_mode = PresentMode::Vsync,
-            "--codec" => {
-                if let Some(val) = iter.next() {
-                    opts.codec = match val.to_ascii_lowercase().as_str() {
-                        "h264" => VideoCodec::H264,
-                        "av1" => VideoCodec::Av1,
-                        _ => VideoCodec::Hevc,
-                    };
-                }
-            }
-            "--bitrate" => {
-                if let Some(val) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
-                    opts.bitrate_kbps = val.max(100);
-                }
-            }
-            "--fps" => {
-                if let Some(val) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
-                    opts.target_fps = val.clamp(1, 240);
-                }
-            }
-            "--output" => {
-                if let Some(val) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
-                    opts.output_index = val;
-                }
-            }
-            _ => {}
-        }
-    }
-    opts
-}
-
 #[cfg(target_os = "windows")]
 mod runner {
     use std::sync::atomic::{AtomicBool, Ordering};

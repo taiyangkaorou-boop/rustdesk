@@ -1,0 +1,380 @@
+//! M3 remote desktop client orchestrating QUIC transport, MF hardware decode, D3D11 render,
+//! and UI input forwarding.
+
+#[cfg(target_os = "windows")]
+mod runner {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result, bail};
+    use capture::{ComMtaGuard, MmcssGuard};
+    use codec::{DecodedGpuTexture, DecoderConfig, EncodedFrame, MfVideoDecoder, VideoDecoder};
+    use protocol::{
+        ControlMessage, DisplayConfig, FeatureFlags, FrameTimings, InputEvent, KeyFrameRequest,
+        LatestSlot, MediaPayloadType, PingMessage, PliReason, VideoCodec, monotonic_now_us,
+    };
+    use render::{
+        ColorSpace, RenderConfig, RenderFrame, RenderWindowConfig, RenderWindowHandle,
+        RenderWindowHooks, run_render_window_with_input,
+    };
+    use transport::{
+        ClientHandshakeConfig, FrameReassembler, PacketTransport, QuicClientConfig,
+        QuicControlSender, QuicTransport, TlsVerificationMode, decode_cursor_datagram,
+        parse_fingerprint_hex, payload_type_to_codec,
+    };
+    use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+
+    use crate::cli::ClientOptions;
+    use crate::d3d11_init::create_shared_d3d11_device;
+
+    const PLI_DEBOUNCE: Duration = Duration::from_millis(200);
+    const REASSEMBLE_TIMEOUT_US: u64 = 100_000;
+
+    struct MediaCtx {
+        device: ID3D11Device,
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+        transport: QuicTransport,
+        control_tx: QuicControlSender,
+        render_slot: Arc<LatestSlot<RenderFrame<DecodedGpuTexture>>>,
+        shutdown: Arc<AtomicBool>,
+        window: RenderWindowHandle,
+    }
+
+    struct DecodeState {
+        decoder: MfVideoDecoder,
+        reassembler: FrameReassembler,
+        last_pli: Instant,
+        last_good_frame_id: u32,
+    }
+
+    fn connect_and_handshake(
+        addr: SocketAddr,
+        options: &ClientOptions,
+    ) -> Result<(QuicTransport, transport::NegotiatedSession)> {
+        let tls_mode = resolve_tls_mode(options)?;
+        let mut transport = QuicTransport::connect(QuicClientConfig {
+            server_addr: addr,
+            server_name: "localhost".to_owned(),
+            tls_mode,
+            connect_timeout: Duration::from_secs(5),
+        })
+        .context("failed to connect to remote host")?;
+
+        let preferred = match options.codec {
+            VideoCodec::H264 => vec![VideoCodec::H264, VideoCodec::Hevc],
+            VideoCodec::Av1 => vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+            VideoCodec::Hevc => vec![VideoCodec::Hevc, VideoCodec::H264],
+        };
+        let hs_cfg = ClientHandshakeConfig {
+            auth_token: options.token.clone(),
+            preferred_codecs: preferred,
+            features: FeatureFlags::INTRA_REFRESH.union(FeatureFlags::CURSOR_SHAPE),
+            display_hint: DisplayConfig {
+                monitor_id: 0,
+                width: 1920,
+                height: 1080,
+                dpi_x: 96,
+                dpi_y: 96,
+                refresh_hz: 60,
+            },
+        };
+        let session = transport
+            .perform_client_handshake(&hs_cfg, Duration::from_secs(5))
+            .context("client handshake failed")?;
+        let _ = transport
+            .control_sender()
+            .try_send_control(ControlMessage::KeyFrameRequest(KeyFrameRequest {
+                reason: PliReason::Initial,
+                last_good_frame_id: 0,
+            }));
+        Ok((transport, session))
+    }
+
+    pub(super) fn run(addr: SocketAddr, options: ClientOptions) -> Result<()> {
+        let (transport, session) = connect_and_handshake(addr, &options)?;
+        let control_tx = transport.control_sender();
+        let device = create_shared_d3d11_device()?;
+        let render_slot = Arc::new(LatestSlot::<RenderFrame<DecodedGpuTexture>>::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let render_cfg = RenderWindowConfig {
+            title: format!(
+                "RustDesk-Next M3 Remote ({:?} {}x{})",
+                session.codec, session.display.width, session.display.height
+            ),
+            render: RenderConfig {
+                width: session.display.width,
+                height: session.display.height,
+                present_mode: options.present_mode,
+                color_space: ColorSpace::Bt709Limited,
+            },
+        };
+
+        let media_handles = Arc::new(std::sync::Mutex::new(Vec::<thread::JoinHandle<()>>::new()));
+        let handles_ref = Arc::clone(&media_handles);
+        let input_tx = control_tx.clone();
+        let slot_ref = Arc::clone(&render_slot);
+        let shut_ref = Arc::clone(&shutdown);
+        let dev_ref = device.clone();
+        let mut transport_slot = Some(transport);
+
+        let ui_res = run_render_window_with_input(
+            device,
+            render_cfg,
+            Arc::clone(&render_slot),
+            Arc::clone(&shutdown),
+            RenderWindowHooks {
+                on_ready: move |window| {
+                    let Some(transport) = transport_slot.take() else {
+                        return;
+                    };
+                    let ctx = MediaCtx {
+                        device: dev_ref,
+                        codec: session.codec,
+                        width: session.display.width,
+                        height: session.display.height,
+                        transport,
+                        control_tx: control_tx.clone(),
+                        render_slot: slot_ref,
+                        shutdown: shut_ref,
+                        window,
+                    };
+                    if let Ok(handle) = thread::Builder::new()
+                        .name("rdx-client-media-ctrl".to_owned())
+                        .spawn(move || run_media_and_control(ctx))
+                        && let Ok(mut list) = handles_ref.lock()
+                    {
+                        list.push(handle);
+                    }
+                },
+                on_input: move |ev| {
+                    let _ = input_tx.try_send_control(ControlMessage::Input(ev));
+                },
+            },
+        );
+
+        shutdown.store(true, Ordering::Release);
+        render_slot.close();
+        if let Ok(mut list) = media_handles.lock() {
+            for handle in list.drain(..) {
+                let _ = handle.join();
+            }
+        }
+        ui_res.context("remote render window loop failed")
+    }
+
+    fn resolve_tls_mode(options: &ClientOptions) -> Result<TlsVerificationMode> {
+        if let Some(hex) = &options.cert_fingerprint {
+            let fp = parse_fingerprint_hex(hex).context("invalid --cert-fingerprint")?;
+            return Ok(TlsVerificationMode::PinnedFingerprint(fp));
+        }
+        if options.insecure {
+            tracing::warn!("TLS certificate verification disabled (--insecure); LAN dev only");
+            return Ok(TlsVerificationMode::InsecureSkipVerify);
+        }
+        bail!("refusing unverified TLS connection: pass --cert-fingerprint <hex> or --insecure")
+    }
+
+    fn run_media_and_control(mut ctx: MediaCtx) {
+        let Ok(_com) = ComMtaGuard::new() else {
+            ctx.shutdown.store(true, Ordering::Release);
+            ctx.window.request_redraw();
+            return;
+        };
+        let _mmcss = MmcssGuard::register();
+
+        let Ok(decoder) = MfVideoDecoder::new(
+            ctx.device.clone(),
+            DecoderConfig {
+                codec: ctx.codec,
+                width: ctx.width,
+                height: ctx.height,
+            },
+        ) else {
+            tracing::error!("failed to initialize remote hardware decoder");
+            ctx.shutdown.store(true, Ordering::Release);
+            ctx.window.request_redraw();
+            return;
+        };
+
+        let mut state = DecodeState {
+            decoder,
+            reassembler: FrameReassembler::default(),
+            last_pli: Instant::now() - PLI_DEBOUNCE,
+            last_good_frame_id: 0,
+        };
+        let mut last_ping = Instant::now();
+        let mut ping_seq = 0u64;
+
+        while !ctx.shutdown.load(Ordering::Acquire) {
+            drain_control(&mut ctx);
+            if last_ping.elapsed() >= Duration::from_secs(2) {
+                last_ping = Instant::now();
+                ping_seq = ping_seq.wrapping_add(1);
+                let _ = ctx
+                    .control_tx
+                    .try_send_control(ControlMessage::Ping(PingMessage {
+                        seq: ping_seq,
+                        sent_ts_us: monotonic_now_us(),
+                    }));
+            }
+            process_next_datagram(&mut ctx, &mut state);
+        }
+
+        let _ = ctx
+            .control_tx
+            .try_send_control(ControlMessage::Input(InputEvent::ReleaseAllInputs));
+        let _ = ctx.control_tx.try_send_control(ControlMessage::Disconnect);
+        ctx.transport.flush_control(Duration::from_millis(100));
+        ctx.transport.close();
+        ctx.window.request_redraw();
+    }
+
+    fn process_next_datagram(ctx: &mut MediaCtx, state: &mut DecodeState) {
+        let datagram = match ctx.transport.recv_media_timeout(Duration::from_millis(8)) {
+            Ok(Some(dg)) => dg,
+            Ok(None) => {
+                if state
+                    .reassembler
+                    .evict_expired(monotonic_now_us(), REASSEMBLE_TIMEOUT_US)
+                {
+                    send_pli(
+                        &ctx.control_tx,
+                        &mut state.last_pli,
+                        PliReason::PacketLoss,
+                        state.last_good_frame_id,
+                    );
+                }
+                return;
+            }
+            Err(_) => {
+                ctx.shutdown.store(true, Ordering::Release);
+                return;
+            }
+        };
+
+        if datagram.header().payload_type == MediaPayloadType::CursorPosition {
+            if let Ok(pos) = decode_cursor_datagram(&datagram) {
+                ctx.window.update_cursor_position(pos);
+            }
+            return;
+        }
+        process_video_datagram(ctx, state, datagram);
+    }
+
+    fn process_video_datagram(
+        ctx: &MediaCtx,
+        state: &mut DecodeState,
+        datagram: protocol::MediaDatagram,
+    ) {
+        let outcome = state
+            .reassembler
+            .push_datagram(datagram, monotonic_now_us());
+        if outcome.needs_pli {
+            send_pli(
+                &ctx.control_tx,
+                &mut state.last_pli,
+                PliReason::PacketLoss,
+                state.last_good_frame_id,
+            );
+        }
+        let Some(frame) = outcome.frame else {
+            return;
+        };
+        let is_keyframe = frame.flags.is_keyframe();
+        if is_keyframe {
+            let _ = state.decoder.reset();
+        }
+        let encoded = EncodedFrame {
+            codec: payload_type_to_codec(frame.payload_type).unwrap_or(ctx.codec),
+            frame_id: frame.frame_id,
+            capture_ts_us: frame.capture_ts_us,
+            encode_done_ts_us: frame.recv_ts_us,
+            is_keyframe,
+            is_intra_refresh: frame.flags.is_intra_refresh(),
+            payload: frame.payload,
+        };
+        match state.decoder.decode(&encoded) {
+            Ok(Some(decoded)) => {
+                state.last_good_frame_id = decoded.frame_id;
+                let timings = FrameTimings {
+                    capture_ts_us: encoded.capture_ts_us,
+                    encode_done_ts_us: frame.recv_ts_us,
+                    send_ts_us: frame.recv_ts_us,
+                    recv_ts_us: frame.recv_ts_us,
+                    decode_done_ts_us: decoded.decode_done_ts_us,
+                    present_ts_us: 0,
+                };
+                ctx.render_slot.push(RenderFrame {
+                    frame_id: decoded.frame_id,
+                    subresource_index: decoded.subresource_index,
+                    color_space: ColorSpace::Bt709Limited,
+                    timings,
+                    texture: decoded.texture,
+                });
+                ctx.window.request_redraw();
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "remote decode error; requesting PLI");
+                let _ = state.decoder.reset();
+                send_pli(
+                    &ctx.control_tx,
+                    &mut state.last_pli,
+                    PliReason::DecodeError,
+                    state.last_good_frame_id,
+                );
+            }
+        }
+    }
+
+    fn drain_control(ctx: &mut MediaCtx) {
+        while let Ok(Some(msg)) = ctx.transport.try_recv_control() {
+            match msg {
+                ControlMessage::CursorShape(shape) => ctx.window.update_cursor_shape(shape),
+                ControlMessage::DisplayConfig(cfg) => {
+                    ctx.window.set_remote_frame_size(cfg.width, cfg.height);
+                }
+                ControlMessage::Pong(pong) => {
+                    let rtt_us = monotonic_now_us().saturating_sub(pong.echoed_sent_ts_us);
+                    tracing::trace!(seq = pong.seq, rtt_us, "control ping/pong RTT");
+                }
+                ControlMessage::Disconnect | ControlMessage::SessionError { .. } => {
+                    ctx.shutdown.store(true, Ordering::Release);
+                    ctx.window.request_redraw();
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn send_pli(
+        control_tx: &QuicControlSender,
+        last_pli: &mut Instant,
+        reason: PliReason,
+        last_good_frame_id: u32,
+    ) {
+        if last_pli.elapsed() < PLI_DEBOUNCE {
+            return;
+        }
+        *last_pli = Instant::now();
+        let _ = control_tx.try_send_control(ControlMessage::KeyFrameRequest(KeyFrameRequest {
+            reason,
+            last_good_frame_id,
+        }));
+    }
+}
+
+/// Runs the M3 remote QUIC client session.
+#[cfg(target_os = "windows")]
+pub fn run_remote(
+    addr: std::net::SocketAddr,
+    options: crate::cli::ClientOptions,
+) -> anyhow::Result<()> {
+    runner::run(addr, options)
+}

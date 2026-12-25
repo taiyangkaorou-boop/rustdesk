@@ -4,17 +4,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use protocol::{LatencyWindow, LatestSlot};
+use protocol::{CursorPosition, CursorShape, InputEvent, LatencyWindow, LatestSlot, MouseButton};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::window::{Window, WindowId};
 
+use crate::input_bridge::{
+    keyboard_event_from_scancode, normalize_window_point, scale_line_wheel_delta,
+    scale_pixel_wheel_delta,
+};
+use crate::layout::compute_letterbox_viewport;
 use crate::win32::D3d11Renderer;
 use crate::{RenderConfig, RenderError, RenderFrame, VideoRenderer};
 
@@ -27,17 +33,51 @@ pub struct RenderWindowConfig {
     pub render: RenderConfig,
 }
 
-/// Cloneable handle used by the decoder thread to wake the UI thread on new frames.
+/// Cross-thread command delivered to the STA `winit` event loop.
+#[derive(Debug, Clone)]
+enum WindowCommand {
+    Redraw,
+    CursorPosition(CursorPosition),
+    CursorShape(CursorShape),
+    RemoteFrameSize { width: u32, height: u32 },
+}
+
+/// Cloneable handle used by worker threads to wake or update the render window.
 #[derive(Clone)]
 pub struct RenderWindowHandle {
-    proxy: EventLoopProxy<()>,
+    proxy: EventLoopProxy<WindowCommand>,
 }
 
 impl RenderWindowHandle {
     /// Signals the UI thread that a new decoded frame is available in the `LatestSlot`.
     pub fn request_redraw(&self) {
-        let _ = self.proxy.send_event(());
+        let _ = self.proxy.send_event(WindowCommand::Redraw);
     }
+
+    /// Updates the remote cursor position without triggering desktop frame re-encoding.
+    pub fn update_cursor_position(&self, pos: CursorPosition) {
+        let _ = self.proxy.send_event(WindowCommand::CursorPosition(pos));
+    }
+
+    /// Uploads a deduplicated cursor shape bitmap into the renderer's cache.
+    pub fn update_cursor_shape(&self, shape: CursorShape) {
+        let _ = self.proxy.send_event(WindowCommand::CursorShape(shape));
+    }
+
+    /// Updates the remote video dimensions used for letterbox input coordinate normalization.
+    pub fn set_remote_frame_size(&self, width: u32, height: u32) {
+        let _ = self
+            .proxy
+            .send_event(WindowCommand::RemoteFrameSize { width, height });
+    }
+}
+
+/// Lifecycle and input callbacks passed to [`run_render_window_with_input`].
+pub struct RenderWindowHooks<F, I> {
+    /// Invoked once the window and D3D11 renderer are ready.
+    pub on_ready: F,
+    /// Invoked synchronously on the UI thread for captured mouse and keyboard events.
+    pub on_input: I,
 }
 
 struct ComStaGuard {
@@ -74,15 +114,18 @@ impl Drop for ComStaGuard {
     }
 }
 
-struct RenderApp<T, F> {
+struct RenderApp<T, F, I> {
     device: ID3D11Device,
     config: RenderWindowConfig,
     frame_slot: Arc<LatestSlot<RenderFrame<T>>>,
     shutdown: Arc<AtomicBool>,
-    proxy: EventLoopProxy<()>,
+    proxy: EventLoopProxy<WindowCommand>,
     on_ready: Option<F>,
+    on_input: I,
     window: Option<Window>,
     renderer: Option<D3d11Renderer>,
+    surface_size: (u32, u32),
+    remote_size: (u32, u32),
     e2e_window: LatencyWindow<120>,
     encode_window: LatencyWindow<120>,
     decode_window: LatencyWindow<120>,
@@ -91,10 +134,11 @@ struct RenderApp<T, F> {
     init_error: Option<RenderError>,
 }
 
-impl<T, F> RenderApp<T, F>
+impl<T, F, I> RenderApp<T, F, I>
 where
     T: AsRef<ID3D11Texture2D> + Send + 'static,
     F: FnOnce(RenderWindowHandle) + 'static,
+    I: FnMut(InputEvent) + 'static,
 {
     fn present_latest(&mut self) {
         let Some(frame) = self.frame_slot.try_take() else {
@@ -153,17 +197,67 @@ where
                     enc_p50_us = enc.p50_us,
                     dec_p50_us = dec.p50_us,
                     ren_p50_us = ren.p50_us,
-                    "loopback frame latency summary"
+                    "frame latency summary"
                 );
             }
         }
     }
+
+    fn forward_input_event(&mut self, event: &WindowEvent) {
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let vp = compute_letterbox_viewport(
+                    self.surface_size.0,
+                    self.surface_size.1,
+                    self.remote_size.0,
+                    self.remote_size.1,
+                );
+                let (x_norm, y_norm) = normalize_window_point(position.x, position.y, vp);
+                (self.on_input)(InputEvent::MouseMove { x_norm, y_norm });
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(mapped) = map_mouse_button(*button) {
+                    (self.on_input)(InputEvent::MouseButton {
+                        button: mapped,
+                        pressed: *state == ElementState::Pressed,
+                    });
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (delta_x, delta_y) = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        (scale_line_wheel_delta(*x), scale_line_wheel_delta(*y))
+                    }
+                    MouseScrollDelta::PixelDelta(pos) => (
+                        scale_pixel_wheel_delta(pos.x),
+                        scale_pixel_wheel_delta(pos.y),
+                    ),
+                };
+                if delta_x != 0 || delta_y != 0 {
+                    (self.on_input)(InputEvent::MouseWheel { delta_x, delta_y });
+                }
+            }
+            WindowEvent::KeyboardInput { event: key, .. } => {
+                if let Some(raw_sc) = key.physical_key.to_scancode()
+                    && let Some(input_ev) =
+                        keyboard_event_from_scancode(raw_sc, key.state == ElementState::Pressed)
+                {
+                    (self.on_input)(input_ev);
+                }
+            }
+            WindowEvent::Focused(false) => {
+                (self.on_input)(InputEvent::ReleaseAllInputs);
+            }
+            _ => {}
+        }
+    }
 }
 
-impl<T, F> ApplicationHandler<()> for RenderApp<T, F>
+impl<T, F, I> ApplicationHandler<WindowCommand> for RenderApp<T, F, I>
 where
     T: AsRef<ID3D11Texture2D> + Send + 'static,
     F: FnOnce(RenderWindowHandle) + 'static,
+    I: FnMut(InputEvent) + 'static,
 {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -196,9 +290,10 @@ where
             }
         };
         let size = window.inner_size();
+        self.surface_size = (size.width.max(1), size.height.max(1));
         let mut render_cfg = self.config.render;
-        render_cfg.width = size.width.max(1);
-        render_cfg.height = size.height.max(1);
+        render_cfg.width = self.surface_size.0;
+        render_cfg.height = self.surface_size.1;
 
         match D3d11Renderer::new(self.device.clone(), hwnd, render_cfg) {
             Ok(renderer) => {
@@ -217,13 +312,32 @@ where
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: ()) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: WindowCommand) {
         if self.shutdown.load(Ordering::Acquire) {
             event_loop.exit();
             return;
         }
-        if let Some(window) = &self.window {
-            window.request_redraw();
+        match event {
+            WindowCommand::Redraw => {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            WindowCommand::CursorPosition(pos) => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    let _ = renderer.update_cursor_position(pos);
+                }
+            }
+            WindowCommand::CursorShape(shape) => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    let _ = renderer.update_cursor_shape(&shape);
+                }
+            }
+            WindowCommand::RemoteFrameSize { width, height } => {
+                if width > 0 && height > 0 {
+                    self.remote_size = (width, height);
+                }
+            }
         }
     }
 
@@ -235,16 +349,17 @@ where
     ) {
         match event {
             WindowEvent::CloseRequested => {
+                (self.on_input)(InputEvent::ReleaseAllInputs);
                 self.shutdown.store(true, Ordering::Release);
                 self.frame_slot.close();
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
-                if size.width > 0
-                    && size.height > 0
-                    && let Some(renderer) = self.renderer.as_mut()
-                {
-                    let _ = renderer.resize(size.width, size.height);
+                if size.width > 0 && size.height > 0 {
+                    self.surface_size = (size.width, size.height);
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        let _ = renderer.resize(size.width, size.height);
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -253,9 +368,60 @@ where
                     event_loop.exit();
                 }
             }
-            _ => {}
+            other => self.forward_input_event(&other),
         }
     }
+}
+
+/// Runs the STA `winit` render window event loop with input capture callbacks.
+///
+/// # Errors
+/// Returns [`RenderError`] if COM initialization, window creation, or swap-chain setup fails.
+pub fn run_render_window_with_input<T, F, I>(
+    device: ID3D11Device,
+    config: RenderWindowConfig,
+    frame_slot: Arc<LatestSlot<RenderFrame<T>>>,
+    shutdown: Arc<AtomicBool>,
+    hooks: RenderWindowHooks<F, I>,
+) -> Result<(), RenderError>
+where
+    T: AsRef<ID3D11Texture2D> + Send + 'static,
+    F: FnOnce(RenderWindowHandle) + 'static,
+    I: FnMut(InputEvent) + 'static,
+{
+    let _com = ComStaGuard::new()?;
+    let event_loop = EventLoop::<WindowCommand>::with_user_event()
+        .build()
+        .map_err(|_| RenderError::Platform {
+            code: -1,
+            context: "winit EventLoop::build",
+        })?;
+    let proxy = event_loop.create_proxy();
+    let initial_size = (config.render.width.max(1), config.render.height.max(1));
+    let mut app = RenderApp {
+        device,
+        config,
+        frame_slot,
+        shutdown,
+        proxy,
+        on_ready: Some(hooks.on_ready),
+        on_input: hooks.on_input,
+        window: None,
+        renderer: None,
+        surface_size: initial_size,
+        remote_size: initial_size,
+        e2e_window: LatencyWindow::new(),
+        encode_window: LatencyWindow::new(),
+        decode_window: LatencyWindow::new(),
+        render_window: LatencyWindow::new(),
+        last_report: Instant::now(),
+        init_error: None,
+    };
+    let _ = event_loop.run_app(&mut app);
+    if let Some(err) = app.init_error {
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Runs the STA `winit` render window event loop until closed or shutdown is requested.
@@ -273,36 +439,27 @@ where
     T: AsRef<ID3D11Texture2D> + Send + 'static,
     F: FnOnce(RenderWindowHandle) + 'static,
 {
-    let _com = ComStaGuard::new()?;
-    let event_loop =
-        EventLoop::<()>::with_user_event()
-            .build()
-            .map_err(|_| RenderError::Platform {
-                code: -1,
-                context: "winit EventLoop::build",
-            })?;
-    let proxy = event_loop.create_proxy();
-    let mut app = RenderApp {
+    run_render_window_with_input(
         device,
         config,
         frame_slot,
         shutdown,
-        proxy,
-        on_ready: Some(on_ready),
-        window: None,
-        renderer: None,
-        e2e_window: LatencyWindow::new(),
-        encode_window: LatencyWindow::new(),
-        decode_window: LatencyWindow::new(),
-        render_window: LatencyWindow::new(),
-        last_report: Instant::now(),
-        init_error: None,
-    };
-    let _ = event_loop.run_app(&mut app);
-    if let Some(err) = app.init_error {
-        return Err(err);
+        RenderWindowHooks {
+            on_ready,
+            on_input: |_| {},
+        },
+    )
+}
+
+const fn map_mouse_button(button: WinitMouseButton) -> Option<MouseButton> {
+    match button {
+        WinitMouseButton::Left => Some(MouseButton::Left),
+        WinitMouseButton::Right => Some(MouseButton::Right),
+        WinitMouseButton::Middle => Some(MouseButton::Middle),
+        WinitMouseButton::Back => Some(MouseButton::X1),
+        WinitMouseButton::Forward => Some(MouseButton::X2),
+        WinitMouseButton::Other(_) => None,
     }
-    Ok(())
 }
 
 fn extract_hwnd(window: &Window) -> Result<HWND, RenderError> {

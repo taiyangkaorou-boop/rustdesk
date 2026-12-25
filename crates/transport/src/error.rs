@@ -1,6 +1,6 @@
 //! Error types for media-plane and control-plane transport.
 
-use protocol::ProtocolError;
+use protocol::{ProtocolError, SessionErrorCode};
 use thiserror::Error;
 
 /// Errors produced by a [`crate::PacketTransport`].
@@ -32,5 +32,35 @@ pub enum TransportError {
     Io {
         /// Static operation context.
         context: &'static str,
+    },
+
+    /// Invalid transport configuration supplied by the caller.
+    #[error("invalid transport config: {reason}")]
+    InvalidConfig {
+        /// Description of the invalid configuration.
+        reason: String,
+    },
+
+    /// TLS certificate generation, parsing, or verification failed.
+    #[error("TLS error: {context}")]
+    Tls {
+        /// Static operation context.
+        context: &'static str,
+    },
+
+    /// Remote host rejected the session handshake.
+    #[error("handshake rejected ({code:?}): {message}")]
+    HandshakeRejected {
+        /// Machine-readable rejection code.
+        code: SessionErrorCode,
+        /// Human-readable rejection reason.
+        message: String,
+    },
+
+    /// Received an unexpected control message during handshake.
+    #[error("unexpected control message: expected {expected}")]
+    UnexpectedMessage {
+        /// Expected message description.
+        expected: &'static str,
     },
 }

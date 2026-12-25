@@ -62,6 +62,7 @@ pub struct DxgiCapturer {
     config: DxgiCapturerConfig,
     duplication: IDXGIOutputDuplication,
     output_info: OutputInfo,
+    desktop_origin: (i32, i32),
     pool: Vec<ID3D11Texture2D>,
     next_pool_idx: usize,
     dirty_rects_buf: Vec<RECT>,
@@ -77,7 +78,8 @@ impl DxgiCapturer {
     /// Returns [`CaptureError`] if the output cannot be duplicated or textures cannot be allocated.
     pub fn new(device: ID3D11Device, config: DxgiCapturerConfig) -> Result<Self, CaptureError> {
         let context = get_immediate_context(&device)?;
-        let (duplication, output_info) = create_duplication(&device, config.output_index)?;
+        let (duplication, output_info, desktop_origin) =
+            create_duplication(&device, config.output_index)?;
         let pool_size = config.pool_size.max(2);
         let pool = create_texture_pool(&device, output_info.width, output_info.height, pool_size)?;
 
@@ -90,6 +92,7 @@ impl DxgiCapturer {
             },
             duplication,
             output_info,
+            desktop_origin,
             pool,
             next_pool_idx: 0,
             dirty_rects_buf: Vec::with_capacity(64),
@@ -104,7 +107,8 @@ impl DxgiCapturer {
     /// # Errors
     /// Returns [`CaptureError`] if duplication or texture pool recreation fails.
     pub fn recreate(&mut self) -> Result<(), CaptureError> {
-        let (duplication, info) = create_duplication(&self.device, self.config.output_index)?;
+        let (duplication, info, origin) =
+            create_duplication(&self.device, self.config.output_index)?;
         if info.width != self.output_info.width || info.height != self.output_info.height {
             self.pool =
                 create_texture_pool(&self.device, info.width, info.height, self.config.pool_size)?;
@@ -112,8 +116,15 @@ impl DxgiCapturer {
         }
         self.duplication = duplication;
         self.output_info = info;
+        self.desktop_origin = origin;
         self.last_cursor_hash = None;
         Ok(())
+    }
+
+    /// Returns the monitor's `(left, top)` origin in Windows virtual-desktop pixel coordinates.
+    #[must_use]
+    pub const fn desktop_origin(&self) -> (i32, i32) {
+        self.desktop_origin
     }
 
     fn acquire_frame(
@@ -376,7 +387,7 @@ fn get_immediate_context(device: &ID3D11Device) -> Result<ID3D11DeviceContext, C
 fn create_duplication(
     device: &ID3D11Device,
     output_index: u32,
-) -> Result<(IDXGIOutputDuplication, OutputInfo), CaptureError> {
+) -> Result<(IDXGIOutputDuplication, OutputInfo, (i32, i32)), CaptureError> {
     let dxgi_device: IDXGIDevice = device.cast().map_err(|err| CaptureError::Platform {
         code: err.code().0,
         context: "cast IDXGIDevice",
@@ -426,7 +437,8 @@ fn create_duplication(
         dpi_y,
         refresh_hz: 60,
     };
-    Ok((duplication, info))
+    let origin = (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top);
+    Ok((duplication, info, origin))
 }
 
 fn query_monitor_dpi(hmonitor: windows::Win32::Graphics::Gdi::HMONITOR) -> (u16, u16) {

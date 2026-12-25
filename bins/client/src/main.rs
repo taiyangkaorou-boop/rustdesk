@@ -1,7 +1,9 @@
 //! Client binary orchestrating transport, decoding, rendering, and input capture.
 
+mod cli;
 mod d3d11_init;
 mod loopback;
+mod remote;
 
 use anyhow::{Context, Result};
 use codec::DecoderConfig;
@@ -20,10 +22,14 @@ fn main() -> Result<()> {
     d3d11_init::enable_per_monitor_v2_dpi();
     init_tracing();
 
-    let options = loopback::parse_args(std::env::args());
+    let options = cli::parse_args(std::env::args())?;
     #[cfg(target_os = "windows")]
-    if options.enabled {
-        return loopback::run_loopback(options);
+    if options.loopback {
+        return loopback::run_loopback(options.to_loopback_options());
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(addr) = options.connect {
+        return remote::run_remote(addr, options);
     }
 
     let supported = [VideoCodec::Hevc, VideoCodec::H264];
@@ -57,7 +63,7 @@ fn main() -> Result<()> {
         codec = ?selected,
         present_mode = ?render_cfg.present_mode,
         color_space = ?render_cfg.color_space,
-        "client M2 ready (pass --loopback to start local GPU zero-copy pipeline)"
+        "client M3 ready (pass --connect <ip:port> --cert-fingerprint <hex> or --loopback)"
     );
     let _ = (
         capture::CaptureError::Timeout,

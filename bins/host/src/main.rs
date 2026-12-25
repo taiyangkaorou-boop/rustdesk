@@ -1,5 +1,12 @@
 //! Host binary orchestrating capture, encoding, transport, and input injection.
 
+mod cli;
+mod d3d11_init;
+mod session;
+
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
+
 use anyhow::{Context, Result};
 use codec::EncoderConfig;
 use input::ViewportRect;
@@ -8,22 +15,31 @@ use protocol::{
 };
 use tracing_subscriber::EnvFilter;
 
+static STOP_FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
 #[cfg(target_os = "windows")]
-fn enable_per_monitor_v2_dpi() {
-    use windows::Win32::UI::HiDpi::{
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
-    };
-    // SAFETY: Configures process-wide DPI awareness early at startup before creating windows.
-    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-}
+fn install_ctrl_c_handler() -> Arc<AtomicBool> {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
 
-#[cfg(not(target_os = "windows"))]
-fn enable_per_monitor_v2_dpi() {}
+    let stop = STOP_FLAG
+        .get_or_init(|| Arc::new(AtomicBool::new(false)))
+        .clone();
+    unsafe extern "system" fn handler(_ctrl_type: u32) -> windows_core::BOOL {
+        if let Some(flag) = STOP_FLAG.get() {
+            flag.store(true, Ordering::Release);
+        }
+        windows_core::BOOL(1)
+    }
+    // SAFETY: Registers a static, signal-safe console control handler that sets an AtomicBool.
+    let _ = unsafe { SetConsoleCtrlHandler(Some(handler), true) };
+    stop
+}
 
 fn probe_supported_codecs() -> Vec<VideoCodec> {
     #[cfg(target_os = "windows")]
@@ -37,8 +53,15 @@ fn probe_supported_codecs() -> Vec<VideoCodec> {
 }
 
 fn main() -> Result<()> {
-    enable_per_monitor_v2_dpi();
+    d3d11_init::enable_per_monitor_v2_dpi();
     init_tracing();
+
+    let options = cli::parse_args(std::env::args())?;
+    #[cfg(target_os = "windows")]
+    if let Some(bind_addr) = options.bind {
+        let stop = install_ctrl_c_handler();
+        return session::run_host(bind_addr, options, stop);
+    }
 
     let supported = probe_supported_codecs();
     let selected = negotiate_video_codec(&supported, &DEFAULT_CODEC_PREFERENCE)
@@ -48,8 +71,8 @@ fn main() -> Result<()> {
         codec: selected,
         width: 1920,
         height: 1080,
-        target_fps: 60,
-        bitrate_kbps: 8_000,
+        target_fps: options.target_fps,
+        bitrate_kbps: options.bitrate_kbps,
         intra_refresh: true,
     };
     encoder_cfg
@@ -71,7 +94,7 @@ fn main() -> Result<()> {
         probed_encoders = ?supported,
         codec = ?selected,
         viewport_valid = viewport.is_valid(),
-        "host M2 ready (network transport and input injection scheduled for M3)"
+        "host M3 ready (pass --bind <ip:port> --token <secret> to start remote session server)"
     );
     let _ = (
         capture::CaptureError::Timeout,

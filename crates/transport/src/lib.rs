@@ -1,12 +1,61 @@
 //! Separate unreliable media-plane and reliable control-plane transport abstractions.
 //!
-//! QUIC (`quinn`) datagram/stream implementations, packetization, and adaptive FEC are
-//! scheduled for milestones M3 and M4.
+//! Provides zero-copy packetization, bounded out-of-order frame reassembly, protocol handshake
+//! helpers, self-signed TLS fingerprint pinning, and a `quinn` QUIC dual-plane transport.
+//!
+//! # Examples
+//! ```
+//! use bytes::Bytes;
+//! use protocol::VideoCodec;
+//! use transport::{FrameReassembler, MediaPacketizer, VideoPacketMetadata};
+//!
+//! let packetizer = MediaPacketizer::new(4);
+//! let mut shards = Vec::new();
+//! packetizer.packetize_video(
+//!     VideoPacketMetadata {
+//!         codec: VideoCodec::Hevc,
+//!         frame_id: 1,
+//!         capture_ts_us: 1_000,
+//!         is_keyframe: true,
+//!         is_intra_refresh: false,
+//!     },
+//!     Bytes::from_static(b"abcdefgh"),
+//!     &mut shards,
+//! )?;
+//! let mut reassembler = FrameReassembler::default();
+//! assert!(reassembler.push_datagram(shards[1].clone(), 1_100).frame.is_none());
+//! let completed = reassembler.push_datagram(shards[0].clone(), 1_200).frame.unwrap();
+//! assert_eq!(completed.payload.as_ref(), b"abcdefgh");
+//! # Ok::<(), transport::TransportError>(())
+//! ```
 
 mod error;
+mod handshake;
+mod packetizer;
+mod quic;
+mod reassembler;
+mod tls;
 
 pub use error::TransportError;
+pub use handshake::{
+    ClientHandshakeConfig, HostHandshakeConfig, NegotiatedSession, build_hello, evaluate_hello,
+    validate_hello_ack,
+};
+pub use packetizer::{
+    MediaPacketizer, VideoPacketMetadata, codec_to_payload_type, payload_type_to_codec,
+};
 use protocol::{ControlMessage, MediaDatagram};
+pub use quic::{
+    QuicClientConfig, QuicControlSender, QuicMediaSender, QuicServerEndpoint, QuicTransport,
+};
+pub use reassembler::{
+    DEFAULT_MAX_IN_FLIGHT_FRAMES, FrameReassembler, MAX_IN_FLIGHT_FRAMES, ReassembleOutcome,
+    ReassembledFrame, decode_cursor_datagram, is_newer_frame_id,
+};
+pub use tls::{
+    ALPN_PROTOCOL, SelfSignedCert, TlsVerificationMode, format_fingerprint_hex,
+    parse_fingerprint_hex,
+};
 
 /// Snapshot of transport-level counters for QoS and ABR reporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

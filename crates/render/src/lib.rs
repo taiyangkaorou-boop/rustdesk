@@ -4,19 +4,24 @@
 //! with waitable swap chains (`MaxFrameLatency = 1`) and optional cursor/HUD overlay.
 
 mod error;
+mod input_bridge;
 mod layout;
 #[cfg(target_os = "windows")]
 mod win32;
 
 pub use error::RenderError;
+pub use input_bridge::{
+    keyboard_event_from_scancode, normalize_window_point, scale_line_wheel_delta,
+    scale_pixel_wheel_delta, split_scancode,
+};
 pub use layout::{
     CursorShapeCache, MAX_CURSOR_CACHE_ENTRIES, ViewportF32, compute_letterbox_viewport,
 };
 use protocol::{CursorPosition, CursorShape, FrameTimings};
 #[cfg(target_os = "windows")]
 pub use win32::{
-    D3d11Renderer, RenderWindowConfig, RenderWindowHandle, run_render_window,
-    verify_nv12_shaders_compile,
+    D3d11Renderer, RenderWindowConfig, RenderWindowHandle, RenderWindowHooks, run_render_window,
+    run_render_window_with_input, verify_nv12_shaders_compile,
 };
 
 /// Color matrix used by the dual-plane NV12 HLSL Pixel Shader.
