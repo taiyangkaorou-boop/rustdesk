@@ -76,6 +76,63 @@ pub const fn keyboard_event_from_scancode(raw: u32, pressed: bool) -> Option<Inp
     })
 }
 
+/// Coalesces high-frequency pointer moves while preserving the latest position before clicks.
+#[derive(Debug, Clone, Copy)]
+pub struct MouseMoveCoalescer {
+    min_interval_us: u64,
+    last_sent: Option<(u16, u16)>,
+    last_sent_ts_us: u64,
+    pending: Option<(u16, u16)>,
+}
+
+impl Default for MouseMoveCoalescer {
+    fn default() -> Self {
+        Self::new(8_000)
+    }
+}
+
+impl MouseMoveCoalescer {
+    /// Creates a coalescer enforcing at least `min_interval_us` between move events.
+    #[must_use]
+    pub const fn new(min_interval_us: u64) -> Self {
+        Self {
+            min_interval_us,
+            last_sent: None,
+            last_sent_ts_us: 0,
+            pending: None,
+        }
+    }
+
+    /// Records a pointer move and returns an event immediately when due.
+    pub fn on_move(&mut self, x_norm: u16, y_norm: u16, now_us: u64) -> Option<InputEvent> {
+        if self.last_sent == Some((x_norm, y_norm)) && self.pending.is_none() {
+            return None;
+        }
+        if self.last_sent.is_none()
+            || now_us.saturating_sub(self.last_sent_ts_us) >= self.min_interval_us
+        {
+            self.last_sent = Some((x_norm, y_norm));
+            self.last_sent_ts_us = now_us;
+            self.pending = None;
+            Some(InputEvent::MouseMove { x_norm, y_norm })
+        } else {
+            self.pending = Some((x_norm, y_norm));
+            None
+        }
+    }
+
+    /// Flushes any throttled latest position (e.g. immediately before a click or wheel event).
+    pub fn flush_pending(&mut self, now_us: u64) -> Option<InputEvent> {
+        let (x_norm, y_norm) = self.pending.take()?;
+        if self.last_sent == Some((x_norm, y_norm)) {
+            return None;
+        }
+        self.last_sent = Some((x_norm, y_norm));
+        self.last_sent_ts_us = now_us;
+        Some(InputEvent::MouseMove { x_norm, y_norm })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,5 +159,35 @@ mod tests {
         assert_eq!(scale_line_wheel_delta(-2.0), -240);
         assert_eq!(scale_line_wheel_delta(f32::NAN), 0);
         assert_eq!(scale_pixel_wheel_delta(100_000.0), i16::MAX);
+    }
+
+    #[test]
+    fn mouse_move_coalescer_deduplicates_throttles_and_flushes_before_click() {
+        let mut c = MouseMoveCoalescer::new(8_000);
+        assert_eq!(
+            c.on_move(10, 20, 1_000),
+            Some(InputEvent::MouseMove {
+                x_norm: 10,
+                y_norm: 20
+            })
+        );
+        assert_eq!(c.on_move(10, 20, 2_000), None);
+        assert_eq!(c.on_move(30, 40, 3_000), None);
+        assert_eq!(c.on_move(50, 60, 4_000), None);
+        assert_eq!(
+            c.flush_pending(5_000),
+            Some(InputEvent::MouseMove {
+                x_norm: 50,
+                y_norm: 60
+            })
+        );
+        assert_eq!(c.flush_pending(6_000), None);
+        assert_eq!(
+            c.on_move(70, 80, 14_000),
+            Some(InputEvent::MouseMove {
+                x_norm: 70,
+                y_norm: 80
+            })
+        );
     }
 }

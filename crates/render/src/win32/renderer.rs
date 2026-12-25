@@ -201,6 +201,13 @@ impl D3d11Renderer {
         self.cursor_cache.len()
     }
 
+    /// Returns `true` when the remote cursor overlay is visible and has a matching uploaded shape.
+    #[must_use]
+    pub fn is_remote_cursor_visible(&self) -> bool {
+        self.last_cursor_pos
+            .is_some_and(|pos| pos.visible && self.cursor_overlay.is_active_for(pos.shape_hash))
+    }
+
     fn cache_nv12_frame(
         &mut self,
         src_tex: &ID3D11Texture2D,

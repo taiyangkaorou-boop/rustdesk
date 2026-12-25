@@ -160,6 +160,7 @@ mod runner {
         };
         let audio_slot_ref = audio_slot.clone();
         let mut transport_slot = Some(transport);
+        let sent_any_input = Arc::new(AtomicBool::new(false));
 
         let ui_res = run_render_window_with_input(
             device,
@@ -186,7 +187,7 @@ mod runner {
                     spawn_client_workers(ctx, audio_slot_ref, shut_ref, handles_ref);
                 },
                 on_input: move |ev| {
-                    let _ = input_tx.try_send_control(ControlMessage::Input(ev));
+                    forward_input_to_host(&input_tx, &sent_any_input, ev);
                 },
             },
         );
@@ -202,6 +203,23 @@ mod runner {
             }
         }
         ui_res.context("remote render window loop failed")
+    }
+
+    fn forward_input_to_host(
+        input_tx: &QuicControlSender,
+        sent_any_input: &AtomicBool,
+        ev: InputEvent,
+    ) {
+        match input_tx.try_send_control(ControlMessage::Input(ev)) {
+            Ok(()) => {
+                if !sent_any_input.swap(true, Ordering::AcqRel) {
+                    tracing::info!(event = ?ev, "client forwarded first remote input event");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, event = ?ev, "failed to enqueue remote input event");
+            }
+        }
     }
 
     fn spawn_client_workers(

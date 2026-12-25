@@ -17,13 +17,21 @@ pub fn attach_thread_to_active_input_desktop() -> bool {
         | DESKTOP_ENUMERATE.0
         | DESKTOP_HOOKCONTROL.0
         | DESKTOP_SWITCHDESKTOP.0;
-    // SAFETY: Opens the active input desktop handle; always closed before returning.
+    // SAFETY: Opens the active input desktop handle; falls back to minimal read/write access for
+    // standard-user sessions and always closes the handle before returning.
     let Ok(desk) = (unsafe {
         OpenInputDesktop(
             DESKTOP_CONTROL_FLAGS(0),
             false,
             DESKTOP_ACCESS_FLAGS(access),
         )
+        .or_else(|_| {
+            OpenInputDesktop(
+                DESKTOP_CONTROL_FLAGS(0),
+                false,
+                DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0),
+            )
+        })
     }) else {
         return false;
     };

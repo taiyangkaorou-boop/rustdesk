@@ -81,6 +81,12 @@ impl CursorOverlay {
         })
     }
 
+    pub(crate) fn is_active_for(&self, shape_hash: u64) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|cur| cur.shape_hash == shape_hash)
+    }
+
     pub(crate) fn ensure_shape_uploaded(
         &mut self,
         device: &ID3D11Device,

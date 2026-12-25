@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use protocol::{
-    ControlMessage, CursorPosition, DisplayConfig, FeatureFlags, MediaPayloadType, PingMessage,
-    SessionErrorCode, VideoCodec,
+    ControlMessage, CursorPosition, DisplayConfig, FeatureFlags, InputEvent, MediaPayloadType,
+    MouseButton, PingMessage, SessionErrorCode, VideoCodec,
 };
 use transport::{
     ClientHandshakeConfig, FrameReassembler, HostHandshakeConfig, MediaPacketizer, PacketTransport,
@@ -355,4 +355,82 @@ fn quic_loopback_transfers_large_300kb_keyframe_without_truncation() {
         .map(|i| ((i.wrapping_mul(31)) % 251) as u8)
         .collect();
     assert_eq!(video.payload.as_ref(), expected.as_slice());
+}
+
+fn run_control_burst_server(
+    server: QuicServerEndpoint,
+    move_count: usize,
+) -> Result<usize, TransportError> {
+    let Some(mut conn) = server.accept_timeout(Duration::from_secs(5))? else {
+        return Err(TransportError::Timeout);
+    };
+    let _session =
+        conn.perform_host_handshake(&host_handshake("lan-token"), Duration::from_secs(5))?;
+    // Delay draining so the client's 600-event mouse burst accumulates in the receive path.
+    thread::sleep(Duration::from_millis(40));
+    let mut received = 0usize;
+    for expected_idx in 0..move_count {
+        let Some(msg) = conn.recv_control_timeout(Duration::from_secs(5))? else {
+            return Err(TransportError::Timeout);
+        };
+        assert_eq!(
+            msg,
+            ControlMessage::Input(InputEvent::MouseMove {
+                x_norm: expected_idx as u16,
+                y_norm: (expected_idx * 2) as u16,
+            })
+        );
+        received += 1;
+    }
+    let Some(click) = conn.recv_control_timeout(Duration::from_secs(5))? else {
+        return Err(TransportError::Timeout);
+    };
+    assert_eq!(
+        click,
+        ControlMessage::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        })
+    );
+    received += 1;
+    Ok(received)
+}
+
+#[test]
+fn quic_loopback_handles_600_mouse_input_burst_without_closing_control() {
+    const MOVE_COUNT: usize = 600;
+    let server = QuicServerEndpoint::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server.local_addr().unwrap();
+    let fp = server.cert_fingerprint();
+    let server_thread = thread::spawn(move || run_control_burst_server(server, MOVE_COUNT));
+
+    let mut client = transport::QuicTransport::connect(QuicClientConfig {
+        server_addr: addr,
+        server_name: "localhost".to_owned(),
+        tls_mode: TlsVerificationMode::PinnedFingerprint(fp),
+        connect_timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let _session = client
+        .perform_client_handshake(&client_handshake("lan-token"), Duration::from_secs(5))
+        .unwrap();
+
+    for idx in 0..MOVE_COUNT {
+        client
+            .send_control(ControlMessage::Input(InputEvent::MouseMove {
+                x_norm: idx as u16,
+                y_norm: (idx * 2) as u16,
+            }))
+            .unwrap();
+    }
+    client
+        .send_control(ControlMessage::Input(InputEvent::MouseButton {
+            button: MouseButton::Left,
+            pressed: true,
+        }))
+        .unwrap();
+    client.flush_control(Duration::from_secs(2));
+
+    let received = server_thread.join().unwrap().unwrap();
+    assert_eq!(received, MOVE_COUNT + 1);
 }

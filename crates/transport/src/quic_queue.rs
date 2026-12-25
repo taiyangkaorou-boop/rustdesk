@@ -33,6 +33,12 @@ struct BoundedQueueState<T> {
     closed: bool,
 }
 
+pub(crate) enum PushOutcome<T> {
+    Enqueued,
+    Full(T),
+    Closed,
+}
+
 pub(crate) struct BoundedRxQueue<T> {
     capacity: usize,
     drop_oldest: bool,
@@ -53,21 +59,28 @@ impl<T> BoundedRxQueue<T> {
         }
     }
 
-    pub(crate) fn push(&self, item: T) -> bool {
+    pub(crate) fn push(&self, item: T) -> PushOutcome<T> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.closed {
-            return false;
+            return PushOutcome::Closed;
         }
         if guard.items.len() >= self.capacity {
             if self.drop_oldest {
                 let _ = guard.items.pop_front();
             } else {
-                return false;
+                return PushOutcome::Full(item);
             }
         }
         guard.items.push_back(item);
         self.ready.notify_one();
-        true
+        PushOutcome::Enqueued
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .closed
     }
 
     pub(crate) fn try_pop(&self) -> Result<Option<T>, TransportError> {

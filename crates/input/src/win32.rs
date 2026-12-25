@@ -305,4 +305,15 @@ mod tests {
         assert_eq!(mi.dy, 0);
         assert!(mi.dwFlags.contains(MOUSEEVENTF_VIRTUALDESK));
     }
+
+    #[test]
+    #[ignore = "requires Windows GPU and interactive desktop session"]
+    fn send_input_zero_delta_move_succeeds_on_interactive_desktop() {
+        let input = make_mouse_input(0, 0, 0, MOUSEEVENTF_MOVE);
+        // SAFETY: Single valid zero-delta relative mouse move does not move the cursor.
+        let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+        // SAFETY: Reads last error code immediately after `SendInput`.
+        let err = unsafe { GetLastError() };
+        assert_eq!(sent, 1, "SendInput failed with last error {err:?}");
+    }
 }

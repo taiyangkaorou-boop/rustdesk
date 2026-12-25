@@ -346,8 +346,43 @@ mod runner {
             .force_immediate_idr();
     }
 
+    fn handle_host_input_event(
+        injector: &mut Win32InputInjector,
+        ev: protocol::InputEvent,
+        injected_any: &mut bool,
+        last_warn: &mut Option<std::time::Instant>,
+    ) {
+        let res = match injector.inject(ev) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let _ = attach_thread_to_active_input_desktop();
+                injector.inject(ev)
+            }
+        };
+        match res {
+            Ok(()) => {
+                if !*injected_any {
+                    *injected_any = true;
+                    tracing::info!(event = ?ev, "host injected first remote input event");
+                }
+            }
+            Err(err) => {
+                if last_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)) {
+                    *last_warn = Some(std::time::Instant::now());
+                    tracing::warn!(
+                        error = %err,
+                        event = ?ev,
+                        "host SendInput failed (if remote foreground window is elevated/Admin, run host as Administrator or Windows Service)"
+                    );
+                }
+            }
+        }
+    }
+
     fn run_control_loop(ctx: ControlLoopCtx<'_>) {
         let _ = attach_thread_to_active_input_desktop();
+        let mut injected_any_input = false;
+        let mut last_inject_warn: Option<std::time::Instant> = None;
         while !ctx.session_stop.load(Ordering::Acquire) && !ctx.global_stop.load(Ordering::Acquire)
         {
             while let Ok(rect) = ctx.monitor_rx.try_recv() {
@@ -355,9 +390,12 @@ mod runner {
             }
             match ctx.conn.recv_control_timeout(Duration::from_millis(50)) {
                 Ok(Some(ControlMessage::Input(ev))) => {
-                    if ctx.injector.inject(ev).is_err() {
-                        let _ = attach_thread_to_active_input_desktop();
-                    }
+                    handle_host_input_event(
+                        ctx.injector,
+                        ev,
+                        &mut injected_any_input,
+                        &mut last_inject_warn,
+                    );
                 }
                 Ok(Some(ControlMessage::KeyFrameRequest(req))) => {
                     let mut guard = ctx

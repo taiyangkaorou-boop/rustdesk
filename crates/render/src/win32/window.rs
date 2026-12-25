@@ -17,8 +17,8 @@ use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::window::{Window, WindowId};
 
 use crate::input_bridge::{
-    keyboard_event_from_scancode, normalize_window_point, scale_line_wheel_delta,
-    scale_pixel_wheel_delta,
+    MouseMoveCoalescer, keyboard_event_from_scancode, normalize_window_point,
+    scale_line_wheel_delta, scale_pixel_wheel_delta,
 };
 use crate::layout::compute_letterbox_viewport;
 use crate::win32::D3d11Renderer;
@@ -128,6 +128,8 @@ struct RenderApp<T, F, I> {
     renderer: Option<D3d11Renderer>,
     surface_size: (u32, u32),
     remote_size: (u32, u32),
+    mouse_coalescer: MouseMoveCoalescer,
+    local_cursor_hidden: bool,
     e2e_window: LatencyWindow<120>,
     encode_window: LatencyWindow<120>,
     decode_window: LatencyWindow<120>,
@@ -209,6 +211,20 @@ where
         }
     }
 
+    fn sync_cursor_visibility(&mut self) {
+        let should_hide = self.config.hide_local_cursor
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(D3d11Renderer::is_remote_cursor_visible);
+        if should_hide != self.local_cursor_hidden
+            && let Some(window) = &self.window
+        {
+            window.set_cursor_visible(!should_hide);
+            self.local_cursor_hidden = should_hide;
+        }
+    }
+
     fn forward_input_event(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::CursorMoved { position, .. } => {
@@ -219,9 +235,20 @@ where
                     self.remote_size.1,
                 );
                 let (x_norm, y_norm) = normalize_window_point(position.x, position.y, vp);
-                (self.on_input)(InputEvent::MouseMove { x_norm, y_norm });
+                if let Some(ev) =
+                    self.mouse_coalescer
+                        .on_move(x_norm, y_norm, protocol::monotonic_now_us())
+                {
+                    (self.on_input)(ev);
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(mv) = self
+                    .mouse_coalescer
+                    .flush_pending(protocol::monotonic_now_us())
+                {
+                    (self.on_input)(mv);
+                }
                 if let Some(mapped) = map_mouse_button(*button) {
                     (self.on_input)(InputEvent::MouseButton {
                         button: mapped,
@@ -230,6 +257,12 @@ where
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if let Some(mv) = self
+                    .mouse_coalescer
+                    .flush_pending(protocol::monotonic_now_us())
+                {
+                    (self.on_input)(mv);
+                }
                 let (delta_x, delta_y) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => {
                         (scale_line_wheel_delta(*x), scale_line_wheel_delta(*y))
@@ -303,9 +336,6 @@ where
 
         match D3d11Renderer::new(self.device.clone(), hwnd, render_cfg) {
             Ok(renderer) => {
-                if self.config.hide_local_cursor {
-                    window.set_cursor_visible(false);
-                }
                 self.renderer = Some(renderer);
                 self.window = Some(window);
                 if let Some(callback) = self.on_ready.take() {
@@ -336,6 +366,7 @@ where
                 if let Some(renderer) = self.renderer.as_mut() {
                     let _ = renderer.update_cursor_position(pos);
                 }
+                self.sync_cursor_visibility();
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -344,6 +375,7 @@ where
                 if let Some(renderer) = self.renderer.as_mut() {
                     let _ = renderer.update_cursor_shape(&shape);
                 }
+                self.sync_cursor_visibility();
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -428,6 +460,8 @@ where
         renderer: None,
         surface_size: initial_size,
         remote_size: initial_size,
+        mouse_coalescer: MouseMoveCoalescer::default(),
+        local_cursor_hidden: false,
         e2e_window: LatencyWindow::new(),
         encode_window: LatencyWindow::new(),
         decode_window: LatencyWindow::new(),

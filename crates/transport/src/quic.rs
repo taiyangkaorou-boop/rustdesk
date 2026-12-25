@@ -17,12 +17,12 @@ use crate::handshake::{
     ClientHandshakeConfig, HostHandshakeConfig, NegotiatedSession, build_hello, evaluate_hello,
     validate_hello_ack,
 };
-use crate::quic_queue::{AtomicStats, BoundedRxQueue};
+use crate::quic_queue::{AtomicStats, BoundedRxQueue, PushOutcome};
 use crate::tls::{SelfSignedCert, TlsVerificationMode, build_client_config, build_server_config};
 use crate::{PacketTransport, TransportError, TransportStats};
 
 const MEDIA_RX_CAPACITY: usize = 2048;
-const CONTROL_QUEUE_CAPACITY: usize = 256;
+const CONTROL_QUEUE_CAPACITY: usize = 2048;
 const CONTROL_READ_CHUNK: usize = 8 * 1024;
 
 /// Configuration used by [`QuicTransport::connect`].
@@ -571,7 +571,7 @@ fn spawn_io_tasks(runtime: &Runtime, args: IoTaskArgs) {
         while let Ok(bytes) = media_conn.read_datagram().await {
             match MediaDatagram::decode(bytes) {
                 Ok(dg) => {
-                    if media_rx.push(dg) {
+                    if matches!(media_rx.push(dg), PushOutcome::Enqueued) {
                         media_stats.media_received.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -623,6 +623,29 @@ async fn run_control_writer(
     let _ = send_stream.finish();
 }
 
+async fn enqueue_control_message(
+    control_rx: &BoundedRxQueue<ControlMessage>,
+    stats: &AtomicStats,
+    mut msg: ControlMessage,
+) -> bool {
+    loop {
+        match control_rx.push(msg) {
+            PushOutcome::Enqueued => {
+                stats.control_received.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            PushOutcome::Full(returned) => {
+                if control_rx.is_closed() {
+                    return false;
+                }
+                msg = returned;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            PushOutcome::Closed => return false,
+        }
+    }
+}
+
 async fn run_control_reader(
     mut recv_stream: quinn::RecvStream,
     control_rx: Arc<BoundedRxQueue<ControlMessage>>,
@@ -639,12 +662,19 @@ async fn run_control_reader(
             break;
         }
         pending.extend_from_slice(&chunk[..n]);
-        while let Ok(Some(msg)) = ControlMessage::try_decode_stream(&mut pending) {
-            if control_rx.push(msg) {
-                stats.control_received.fetch_add(1, Ordering::Relaxed);
-            } else {
-                control_rx.close();
-                return;
+        loop {
+            match ControlMessage::try_decode_stream(&mut pending) {
+                Ok(Some(msg)) => {
+                    if !enqueue_control_message(&control_rx, &stats, msg).await {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(error = %err, "control stream decode error");
+                    control_rx.close();
+                    return;
+                }
             }
         }
     }
