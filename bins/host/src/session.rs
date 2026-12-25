@@ -498,35 +498,71 @@ mod runner {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take_force_idr(monotonic_now_us());
-            match capturer.capture_next_frame(timeout_ms, force_refresh) {
-                Ok(CaptureEvent::Frame { frame, cursor }) => {
-                    if let Some(update) = cursor {
-                        send_cursor(&ctx, &mut cursor_packetizer, &mut cursor_seq, update);
-                    }
-                    let mut send_ctx = EncodeSendCtx {
-                        ctx: &ctx,
-                        converter: &mut converter,
-                        encoder: &mut encoder,
-                        packetizer: &packetizer,
-                        fec_policy: &fec_policy,
-                        codec: active_codec,
-                    };
-                    if !encode_and_send_frame(&mut send_ctx, &frame, force_refresh, &mut shards) {
-                        return;
-                    }
+            let mut send_ctx = EncodeSendCtx {
+                ctx: &ctx,
+                converter: &mut converter,
+                encoder: &mut encoder,
+                packetizer: &packetizer,
+                fec_policy: &fec_policy,
+                codec: active_codec,
+            };
+            let keep_going = process_host_capture_step(
+                &mut send_ctx,
+                &mut capturer,
+                &mut cursor_packetizer,
+                &mut cursor_seq,
+                &mut shards,
+                timeout_ms,
+                force_refresh,
+            );
+            if !keep_going {
+                break;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_host_capture_step(
+        send_ctx: &mut EncodeSendCtx<'_>,
+        capturer: &mut DxgiCapturer,
+        cursor_packetizer: &mut MediaPacketizer,
+        cursor_seq: &mut u32,
+        shards: &mut Vec<protocol::MediaDatagram>,
+        timeout_ms: u32,
+        force_refresh: bool,
+    ) -> bool {
+        let ctx = send_ctx.ctx;
+        match capturer.capture_next_frame(timeout_ms, force_refresh) {
+            Ok(CaptureEvent::Frame { frame, cursor }) => {
+                if let Some(update) = cursor {
+                    send_cursor(ctx, cursor_packetizer, cursor_seq, update);
                 }
-                Ok(CaptureEvent::CursorOnly(update)) => {
-                    send_cursor(&ctx, &mut cursor_packetizer, &mut cursor_seq, update);
+                !matches!(
+                    encode_and_send_frame(send_ctx, &frame, force_refresh, shards),
+                    SendOutcome::Disconnected
+                )
+            }
+            Ok(CaptureEvent::CursorOnly(update)) => {
+                send_cursor(ctx, cursor_packetizer, cursor_seq, update);
+                if force_refresh {
+                    relatch_idr(&ctx.adaptive);
                 }
-                Ok(CaptureEvent::NoChange | CaptureEvent::Timeout) => {}
-                Err(CaptureError::AccessLost) => {
-                    handle_access_lost(&ctx, &mut capturer);
+                true
+            }
+            Ok(CaptureEvent::NoChange | CaptureEvent::Timeout) => {
+                if force_refresh {
+                    relatch_idr(&ctx.adaptive);
                 }
-                Err(err) => {
-                    tracing::error!(error = %err, "fatal host capture error");
-                    ctx.shutdown.store(true, Ordering::Release);
-                    break;
-                }
+                true
+            }
+            Err(CaptureError::AccessLost) => {
+                handle_access_lost(ctx, capturer);
+                true
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "fatal host capture error");
+                ctx.shutdown.store(true, Ordering::Release);
+                false
             }
         }
     }
@@ -563,14 +599,31 @@ mod runner {
         codec: VideoCodec,
     }
 
+    enum SendOutcome {
+        SentFrame,
+        NoFrameYet,
+        Disconnected,
+    }
+
+    fn relatch_idr(adaptive: &AdaptiveState) {
+        adaptive
+            .recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .force_immediate_idr();
+    }
+
     fn encode_and_send_frame(
         s: &mut EncodeSendCtx<'_>,
         frame: &capture::CapturedFrame<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
         force_refresh: bool,
         shards: &mut Vec<protocol::MediaDatagram>,
-    ) -> bool {
+    ) -> SendOutcome {
         let Ok(nv12) = s.converter.convert(&frame.texture) else {
-            return true;
+            if force_refresh {
+                relatch_idr(&s.ctx.adaptive);
+            }
+            return SendOutcome::NoFrameYet;
         };
         let input = EncodeInput {
             capture_ts_us: frame.capture_ts_us,
@@ -578,7 +631,10 @@ mod runner {
             texture: nv12,
         };
         let Ok(Some(encoded)) = s.encoder.encode(&input) else {
-            return true;
+            if force_refresh {
+                relatch_idr(&s.ctx.adaptive);
+            }
+            return SendOutcome::NoFrameYet;
         };
         let max_payload = s.packetizer.max_payload().max(1);
         let est_data_shards = encoded.payload.len().div_ceil(max_payload).min(255) as u16;
@@ -593,7 +649,11 @@ mod runner {
             is_keyframe: encoded.is_keyframe,
             is_intra_refresh: encoded.is_intra_refresh,
         };
-        send_encoded_shards(s, meta, encoded.payload, parity_shards, shards)
+        if send_encoded_shards(s, meta, encoded.payload, parity_shards, shards) {
+            SendOutcome::SentFrame
+        } else {
+            SendOutcome::Disconnected
+        }
     }
 
     fn init_encoder_parts(

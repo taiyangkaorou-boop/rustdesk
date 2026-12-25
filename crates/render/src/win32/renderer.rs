@@ -116,6 +116,8 @@ impl D3d11Renderer {
         let sampler = create_linear_sampler(&device)?;
         let params_buffer = create_params_buffer(&device)?;
         let cursor_overlay = CursorOverlay::new(&device)?;
+        clear_rtv_black(&context, &rtv);
+        let _ = present_with_mode(&swap_chain, config.present_mode, allow_tearing);
 
         Ok(Self {
             device,
@@ -184,17 +186,7 @@ impl D3d11Renderer {
     }
 
     fn present_back_buffer(&self) -> Result<(), RenderError> {
-        let (sync_interval, flags) = match self.present_mode {
-            PresentMode::LowLatencyTearing if self.allow_tearing => (0, DXGI_PRESENT_ALLOW_TEARING),
-            PresentMode::LowLatencyTearing => (0, DXGI_PRESENT(0)),
-            PresentMode::Vsync => (1, DXGI_PRESENT(0)),
-        };
-        // SAFETY: Presents back buffer 0 with configured tearing/vsync mode.
-        let hr = unsafe { self.swap_chain.Present(sync_interval, flags) };
-        if hr.is_err() {
-            return Err(map_dxgi_error(hr, "IDXGISwapChain::Present"));
-        }
-        Ok(())
+        present_with_mode(&self.swap_chain, self.present_mode, self.allow_tearing)
     }
 
     /// Returns the most recently reported cursor position, if any.
@@ -265,57 +257,108 @@ impl D3d11Renderer {
         frame_size: (u32, u32),
         color_space: ColorSpace,
     ) {
-        let params = RenderParams {
-            color_space: match color_space {
-                ColorSpace::Bt709Limited => 0,
-                ColorSpace::Bt709Full => 1,
-                ColorSpace::Srgb => 2,
-            },
-            _pad0: 0,
-            uv_scale_x: 1.0,
-            uv_scale_y: 1.0,
-        };
         let vp = compute_letterbox_viewport(self.width, self.height, frame_size.0, frame_size.1);
-        let d3d_vp = D3D11_VIEWPORT {
-            TopLeftX: vp.x,
-            TopLeftY: vp.y,
-            Width: vp.width,
-            Height: vp.height,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
+        let pipeline = Nv12DrawPipeline {
+            context: &self.context,
+            vertex_shader: &self.vertex_shader,
+            pixel_shader: &self.pixel_shader,
+            sampler: &self.sampler,
+            params_buffer: &self.params_buffer,
         };
-        let black = [0.0f32, 0.0, 0.0, 1.0];
-        let rtvs = [Some(rtv.clone())];
-        let srvs = [Some(srvs[0].clone()), Some(srvs[1].clone())];
-        let empty_srvs = [None, None];
-        let samplers = [Some(self.sampler.clone())];
-        let cbuffers = [Some(self.params_buffer.clone())];
+        execute_nv12_draw(&pipeline, rtv, srvs, vp, color_space);
+    }
+}
 
-        // SAFETY: All pipeline objects live on `self.device` and remain alive for the draw call.
-        // SRVs are immediately unbound afterwards so DXVA decoder surfaces are never held past Present.
-        unsafe {
-            self.context.UpdateSubresource(
-                &self.params_buffer,
-                0,
-                None,
-                std::ptr::from_ref(&params).cast(),
-                0,
-                0,
-            );
-            self.context.ClearRenderTargetView(rtv, &black);
-            self.context.OMSetRenderTargets(Some(&rtvs), None);
-            self.context
-                .RSSetViewports(Some(std::slice::from_ref(&d3d_vp)));
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&self.vertex_shader, None);
-            self.context.PSSetShader(&self.pixel_shader, None);
-            self.context.PSSetConstantBuffers(0, Some(&cbuffers));
-            self.context.PSSetSamplers(0, Some(&samplers));
-            self.context.PSSetShaderResources(0, Some(&srvs));
-            self.context.Draw(3, 0);
-            self.context.PSSetShaderResources(0, Some(&empty_srvs));
-        }
+struct Nv12DrawPipeline<'a> {
+    context: &'a ID3D11DeviceContext,
+    vertex_shader: &'a ID3D11VertexShader,
+    pixel_shader: &'a ID3D11PixelShader,
+    sampler: &'a ID3D11SamplerState,
+    params_buffer: &'a ID3D11Buffer,
+}
+
+fn clear_rtv_black(context: &ID3D11DeviceContext, rtv: &ID3D11RenderTargetView) {
+    let black = [0.0f32, 0.0, 0.0, 1.0];
+    // SAFETY: `rtv` is a valid render target view on the same device as `context`.
+    unsafe { context.ClearRenderTargetView(rtv, &black) };
+}
+
+fn present_with_mode(
+    swap_chain: &IDXGISwapChain1,
+    present_mode: PresentMode,
+    allow_tearing: bool,
+) -> Result<(), RenderError> {
+    let (sync_interval, flags) = match present_mode {
+        PresentMode::LowLatencyTearing if allow_tearing => (0, DXGI_PRESENT_ALLOW_TEARING),
+        PresentMode::LowLatencyTearing => (0, DXGI_PRESENT(0)),
+        PresentMode::Vsync => (1, DXGI_PRESENT(0)),
+    };
+    // SAFETY: Presents back buffer 0 with configured tearing/vsync mode.
+    let hr = unsafe { swap_chain.Present(sync_interval, flags) };
+    if hr.is_err() {
+        return Err(map_dxgi_error(hr, "IDXGISwapChain::Present"));
+    }
+    Ok(())
+}
+
+fn execute_nv12_draw(
+    p: &Nv12DrawPipeline<'_>,
+    rtv: &ID3D11RenderTargetView,
+    srvs: [ID3D11ShaderResourceView; 2],
+    vp: crate::layout::ViewportF32,
+    color_space: ColorSpace,
+) {
+    let params = RenderParams {
+        color_space: match color_space {
+            ColorSpace::Bt709Limited => 0,
+            ColorSpace::Bt709Full => 1,
+            ColorSpace::Srgb => 2,
+        },
+        _pad0: 0,
+        uv_scale_x: 1.0,
+        uv_scale_y: 1.0,
+    };
+    let d3d_vp = D3D11_VIEWPORT {
+        TopLeftX: vp.x,
+        TopLeftY: vp.y,
+        Width: vp.width,
+        Height: vp.height,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    let black = [0.0f32, 0.0, 0.0, 1.0];
+    let rtvs = [Some(rtv.clone())];
+    let srvs = [Some(srvs[0].clone()), Some(srvs[1].clone())];
+    let empty_srvs = [None, None];
+    let samplers = [Some(p.sampler.clone())];
+    let cbuffers = [Some(p.params_buffer.clone())];
+
+    // SAFETY: All pipeline objects live on the same device and remain alive for the draw call.
+    // Bind `b0` on BOTH VS (for `uv_scale_*`) and PS (for `color_space`), then unbind SRVs
+    // immediately so DXVA decoder surfaces are never held past Present.
+    unsafe {
+        p.context.UpdateSubresource(
+            p.params_buffer,
+            0,
+            None,
+            std::ptr::from_ref(&params).cast(),
+            0,
+            0,
+        );
+        p.context.ClearRenderTargetView(rtv, &black);
+        p.context.OMSetRenderTargets(Some(&rtvs), None);
+        p.context
+            .RSSetViewports(Some(std::slice::from_ref(&d3d_vp)));
+        p.context
+            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        p.context.VSSetShader(p.vertex_shader, None);
+        p.context.VSSetConstantBuffers(0, Some(&cbuffers));
+        p.context.PSSetShader(p.pixel_shader, None);
+        p.context.PSSetConstantBuffers(0, Some(&cbuffers));
+        p.context.PSSetSamplers(0, Some(&samplers));
+        p.context.PSSetShaderResources(0, Some(&srvs));
+        p.context.Draw(3, 0);
+        p.context.PSSetShaderResources(0, Some(&empty_srvs));
     }
 }
 
@@ -341,7 +384,13 @@ impl VideoRenderer for D3d11Renderer {
         .map_err(|err| map_dxgi_error(err.code(), "IDXGISwapChain::ResizeBuffers"))?;
         self.width = width;
         self.height = height;
-        self.rtv = Some(create_back_buffer_rtv(&self.device, &self.swap_chain)?);
+        let rtv = create_back_buffer_rtv(&self.device, &self.swap_chain)?;
+        if self.nv12_copy_cache.is_none() {
+            clear_rtv_black(&self.context, &rtv);
+            let _ = present_with_mode(&self.swap_chain, self.present_mode, self.allow_tearing);
+        }
+        self.rtv = Some(rtv);
+        self.cursor_dirty = true;
         Ok(())
     }
 
@@ -654,3 +703,7 @@ fn map_dxgi_error(code: windows_core::HRESULT, context: &'static str) -> RenderE
         }
     }
 }
+
+#[cfg(test)]
+#[path = "renderer_tests.rs"]
+mod tests;

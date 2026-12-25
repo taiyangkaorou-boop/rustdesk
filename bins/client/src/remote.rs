@@ -53,6 +53,7 @@ mod runner {
         qos_tracker: QosTracker,
         last_pli: Instant,
         last_good_frame_id: u32,
+        decoded_any: bool,
     }
 
     fn resolve_client_codecs(preferred: VideoCodec) -> Vec<VideoCodec> {
@@ -257,7 +258,15 @@ mod runner {
             qos_tracker: QosTracker::default(),
             last_pli: Instant::now() - PLI_DEBOUNCE,
             last_good_frame_id: 0,
+            decoded_any: false,
         };
+        // Request a fresh IDR once the window and DXVA decoder are live.
+        let _ = ctx
+            .control_tx
+            .try_send_control(ControlMessage::KeyFrameRequest(KeyFrameRequest {
+                reason: PliReason::Initial,
+                last_good_frame_id: 0,
+            }));
         let mut last_ping = Instant::now();
         let mut ping_seq = 0u64;
 
@@ -387,7 +396,7 @@ mod runner {
             outcome.fec_recovered,
         );
         let is_keyframe = frame.flags.is_keyframe();
-        if is_keyframe {
+        if is_keyframe && state.decoded_any {
             let _ = state.decoder.reset();
         }
         let encoded = EncodedFrame {
@@ -401,6 +410,7 @@ mod runner {
         };
         match state.decoder.decode(&encoded) {
             Ok(Some(decoded)) => {
+                state.decoded_any = true;
                 state.last_good_frame_id = decoded.frame_id;
                 let decode_us = decoded
                     .decode_done_ts_us

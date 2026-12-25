@@ -260,50 +260,71 @@ mod runner {
         };
         let info = capturer.output_info();
         let _ = tx_meta.send(Ok((selected, info.width, info.height)));
-
         let timeout_ms = (1_000 / ctx.options.target_fps.max(1)).max(8);
         while !ctx.shutdown.load(Ordering::Acquire) {
             let force_refresh = ctx.pli_flag.swap(false, Ordering::AcqRel);
-            match capturer.capture_next_frame(timeout_ms, force_refresh) {
-                Ok(CaptureEvent::Frame { frame, .. }) => {
-                    let Ok(nv12) = converter.convert(&frame.texture) else {
-                        continue;
-                    };
-                    let input = EncodeInput {
-                        capture_ts_us: frame.capture_ts_us,
-                        force_keyframe: force_refresh,
-                        texture: nv12,
-                    };
-                    match encoder.encode(&input) {
-                        Ok(Some(encoded)) => {
-                            if ctx.encoded_queue.push(encoded) {
-                                ctx.pli_flag.store(true, Ordering::Release);
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => tracing::warn!(error = %err, "encoder error"),
-                    }
-                }
-                Ok(
-                    CaptureEvent::CursorOnly(_) | CaptureEvent::NoChange | CaptureEvent::Timeout,
-                ) => {
-                    if force_refresh {
-                        ctx.pli_flag.store(true, Ordering::Release);
-                    }
-                }
-                Err(CaptureError::AccessLost) => {
-                    tracing::info!("DXGI access lost; recreating duplicator");
-                    if capturer.recreate().is_ok() {
-                        ctx.pli_flag.store(true, Ordering::Release);
-                    }
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "fatal capture error");
-                    ctx.shutdown.store(true, Ordering::Release);
-                    break;
-                }
+            let step = CaptureStepState {
+                ctx: &ctx,
+                capturer: &mut capturer,
+                converter: &mut converter,
+                encoder: &mut encoder,
+            };
+            if !run_capture_step(step, timeout_ms, force_refresh) {
+                break;
             }
         }
+    }
+
+    struct CaptureStepState<'a> {
+        ctx: &'a CaptureThreadCtx,
+        capturer: &'a mut DxgiCapturer,
+        converter: &'a mut D3d11ColorConverter,
+        encoder: &'a mut MfVideoEncoder,
+    }
+
+    fn run_capture_step(s: CaptureStepState<'_>, timeout_ms: u32, force_refresh: bool) -> bool {
+        match s.capturer.capture_next_frame(timeout_ms, force_refresh) {
+            Ok(CaptureEvent::Frame { frame, .. }) => {
+                let Ok(nv12) = s.converter.convert(&frame.texture) else {
+                    return true;
+                };
+                let input = EncodeInput {
+                    capture_ts_us: frame.capture_ts_us,
+                    force_keyframe: force_refresh,
+                    texture: nv12,
+                };
+                match s.encoder.encode(&input) {
+                    Ok(Some(encoded)) => {
+                        if s.ctx.encoded_queue.push(encoded) {
+                            s.ctx.pli_flag.store(true, Ordering::Release);
+                        }
+                    }
+                    Ok(None) if force_refresh => {
+                        s.ctx.pli_flag.store(true, Ordering::Release);
+                    }
+                    Ok(None) => {}
+                    Err(err) => tracing::warn!(error = %err, "encoder error"),
+                }
+            }
+            Ok(CaptureEvent::CursorOnly(_) | CaptureEvent::NoChange | CaptureEvent::Timeout)
+                if force_refresh =>
+            {
+                s.ctx.pli_flag.store(true, Ordering::Release);
+            }
+            Ok(CaptureEvent::CursorOnly(_) | CaptureEvent::NoChange | CaptureEvent::Timeout) => {}
+            Err(CaptureError::AccessLost) => {
+                tracing::info!("DXGI access lost; recreating duplicator");
+                if s.capturer.recreate().is_ok() {
+                    s.ctx.pli_flag.store(true, Ordering::Release);
+                }
+            }
+            Err(err) => {
+                tracing::error!(error = %err, "fatal capture error");
+                s.ctx.shutdown.store(true, Ordering::Release);
+                return false;
+            }
+        }
+        true
     }
 
     fn run_decode(ctx: DecodeThreadCtx) {

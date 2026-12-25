@@ -375,6 +375,9 @@ where
                     if let Some(renderer) = self.renderer.as_mut() {
                         let _ = renderer.resize(size.width, size.height);
                     }
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
