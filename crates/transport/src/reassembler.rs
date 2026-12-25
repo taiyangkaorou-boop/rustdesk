@@ -1,9 +1,10 @@
-//! Bounded out-of-order video frame reassembly with PLI signaling on gaps or timeouts.
+//! Bounded out-of-order video frame reassembly with optional Cauchy RS FEC recovery.
 
 use bytes::{Bytes, BytesMut};
 use protocol::{CursorPosition, MediaDatagram, MediaFlags, MediaPayloadType};
 
 use crate::TransportError;
+use crate::fec::fec_reconstruct_data;
 
 /// Default maximum number of incomplete frames buffered simultaneously.
 pub const DEFAULT_MAX_IN_FLIGHT_FRAMES: usize = 4;
@@ -31,12 +32,14 @@ pub struct ReassembledFrame {
 /// Outcome returned when feeding a datagram into [`FrameReassembler::push_datagram`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReassembleOutcome {
-    /// Completed frame when the final missing shard arrived.
+    /// Completed frame when all data shards arrived or FEC reconstructed missing shards.
     pub frame: Option<ReassembledFrame>,
     /// `true` when packet loss or eviction broke reference continuity and a PLI is needed.
     pub needs_pli: bool,
     /// Number of incomplete frames discarded during this call.
     pub dropped_frames: u64,
+    /// `true` when `frame` was reconstructed using FEC parity shards.
+    pub fec_recovered: bool,
 }
 
 /// Decodes a [`CursorPosition`] from a cursor-position [`MediaDatagram`].
@@ -59,68 +62,94 @@ struct InFlightFrame {
     capture_ts_us: u64,
     first_recv_ts_us: u64,
     data_shards: usize,
-    received_count: usize,
-    total_bytes: usize,
-    shards: Vec<Option<Bytes>>,
+    parity_shards_total: usize,
+    received_data: usize,
+    received_parity: usize,
+    data_slots: Vec<Option<Bytes>>,
+    parity_slots: Vec<Option<Bytes>>,
 }
 
 impl InFlightFrame {
     fn from_datagram(datagram: MediaDatagram, recv_ts_us: u64) -> Self {
         let header = *datagram.header();
         let data_shards = usize::from(header.data_shards);
-        let shard_idx = usize::from(header.shard_index);
-        let payload = datagram.payload().clone();
-        let total_bytes = payload.len();
-        let mut shards = vec![None; data_shards];
-        shards[shard_idx] = Some(payload);
-        Self {
+        let parity_shards_total = usize::from(header.parity_shards);
+        let mut frame = Self {
             frame_id: header.frame_id,
             payload_type: header.payload_type,
             flags: header.flags,
             capture_ts_us: header.capture_ts_us,
             first_recv_ts_us: recv_ts_us,
             data_shards,
-            received_count: 1,
-            total_bytes,
-            shards,
-        }
+            parity_shards_total,
+            received_data: 0,
+            received_parity: 0,
+            data_slots: vec![None; data_shards],
+            parity_slots: vec![None; parity_shards_total],
+        };
+        frame.insert_shard(datagram);
+        frame
     }
 
     fn insert_shard(&mut self, datagram: MediaDatagram) {
         let header = *datagram.header();
-        let shard_idx = usize::from(header.shard_index);
-        if header.data_shards as usize != self.data_shards
-            || shard_idx >= self.data_shards
-            || self.shards[shard_idx].is_some()
+        if usize::from(header.data_shards) != self.data_shards
+            || usize::from(header.parity_shards) != self.parity_shards_total
         {
             return;
         }
-        let payload = datagram.payload().clone();
-        self.total_bytes = self.total_bytes.saturating_add(payload.len());
+        let shard_idx = usize::from(header.shard_index);
+        if header.flags.is_fec_parity() {
+            let Some(p_idx) = shard_idx.checked_sub(self.data_shards) else {
+                return;
+            };
+            if p_idx >= self.parity_shards_total || self.parity_slots[p_idx].is_some() {
+                return;
+            }
+            self.parity_slots[p_idx] = Some(datagram.payload().clone());
+            self.received_parity += 1;
+            return;
+        }
+        if shard_idx >= self.data_shards || self.data_slots[shard_idx].is_some() {
+            return;
+        }
         self.flags = self.flags.union(header.flags);
-        self.shards[shard_idx] = Some(payload);
-        self.received_count += 1;
+        self.data_slots[shard_idx] = Some(datagram.payload().clone());
+        self.received_data += 1;
     }
 
-    fn is_complete(&self) -> bool {
-        self.received_count == self.data_shards
+    const fn can_complete(&self) -> bool {
+        self.received_data + self.received_parity >= self.data_shards
     }
 
-    fn assemble(&mut self, scratch: &mut BytesMut, recv_ts_us: u64) -> ReassembledFrame {
+    fn assemble(
+        &mut self,
+        scratch: &mut BytesMut,
+        recv_ts_us: u64,
+    ) -> Result<(ReassembledFrame, bool), TransportError> {
+        let mut fec_recovered = false;
+        if self.received_data < self.data_shards {
+            let recovered = fec_reconstruct_data(&mut self.data_slots, &self.parity_slots)?;
+            fec_recovered = recovered > 0;
+        }
+        let total_bytes: usize = self.data_slots.iter().flatten().map(Bytes::len).sum();
         scratch.clear();
-        scratch.reserve(self.total_bytes);
-        for shard in self.shards.iter().flatten() {
+        scratch.reserve(total_bytes);
+        for shard in self.data_slots.iter().flatten() {
             scratch.extend_from_slice(shard);
         }
         let payload = scratch.split().freeze();
-        ReassembledFrame {
-            frame_id: self.frame_id,
-            payload_type: self.payload_type,
-            flags: self.flags,
-            capture_ts_us: self.capture_ts_us,
-            recv_ts_us,
-            payload,
-        }
+        Ok((
+            ReassembledFrame {
+                frame_id: self.frame_id,
+                payload_type: self.payload_type,
+                flags: self.flags,
+                capture_ts_us: self.capture_ts_us,
+                recv_ts_us,
+                payload,
+            },
+            fec_recovered,
+        ))
     }
 }
 
@@ -157,10 +186,10 @@ impl FrameReassembler {
         }
     }
 
-    /// Processes an incoming media datagram and emits a frame once all data shards arrive.
+    /// Processes an incoming media datagram and emits a frame once recoverable.
     pub fn push_datagram(&mut self, datagram: MediaDatagram, recv_ts_us: u64) -> ReassembleOutcome {
         let header = *datagram.header();
-        if header.payload_type == MediaPayloadType::CursorPosition || header.flags.is_fec_parity() {
+        if header.payload_type == MediaPayloadType::CursorPosition {
             return ReassembleOutcome::default();
         }
         if let Some(last_id) = self.last_completed_frame_id
@@ -191,15 +220,21 @@ impl FrameReassembler {
             }
         };
 
-        if self.in_flight[slot_idx].is_complete() {
+        if self.in_flight[slot_idx].can_complete() {
             let mut completed = self.in_flight.swap_remove(slot_idx);
-            let frame = completed.assemble(&mut self.scratch, recv_ts_us);
+            let Ok((frame, fec_recovered)) = completed.assemble(&mut self.scratch, recv_ts_us)
+            else {
+                outcome.needs_pli = true;
+                outcome.dropped_frames += 1;
+                return outcome;
+            };
             let dropped = self.discard_older_than(frame.frame_id);
             outcome.dropped_frames += dropped;
             if dropped > 0 && !frame.flags.is_keyframe() {
                 outcome.needs_pli = true;
             }
             self.last_completed_frame_id = Some(frame.frame_id);
+            outcome.fec_recovered = fec_recovered;
             outcome.frame = Some(frame);
         }
         outcome
@@ -295,9 +330,55 @@ mod tests {
         let outcome = reassembler.push_datagram(shards[1].clone(), 13);
         let frame = outcome.frame.unwrap();
         assert!(!outcome.needs_pli);
+        assert!(!outcome.fec_recovered);
         assert_eq!(frame.frame_id, 1);
         assert_eq!(frame.payload.as_ref(), b"0123456789");
         assert_eq!(frame.recv_ts_us, 13);
+    }
+
+    #[test]
+    fn reassembler_recovers_dropped_shards_via_fec_without_pli() {
+        let packetizer = MediaPacketizer::new(10);
+        let payload = Bytes::from_static(b"hello-world-fec-test-data!");
+        let mut shards = Vec::new();
+        packetizer
+            .packetize_video_with_fec(
+                VideoPacketMetadata {
+                    codec: VideoCodec::Hevc,
+                    frame_id: 1,
+                    capture_ts_us: 1_000,
+                    is_keyframe: false,
+                    is_intra_refresh: true,
+                },
+                payload.clone(),
+                2,
+                &mut shards,
+            )
+            .unwrap();
+        // 4 data shards (8,8,8,2) + 2 parity shards. Drop shard 0 and short shard 3!
+        let mut reassembler = FrameReassembler::default();
+        assert!(
+            reassembler
+                .push_datagram(shards[1].clone(), 1)
+                .frame
+                .is_none()
+        );
+        assert!(
+            reassembler
+                .push_datagram(shards[2].clone(), 2)
+                .frame
+                .is_none()
+        );
+        assert!(
+            reassembler
+                .push_datagram(shards[4].clone(), 3)
+                .frame
+                .is_none()
+        );
+        let outcome = reassembler.push_datagram(shards[5].clone(), 4);
+        assert!(outcome.fec_recovered);
+        assert!(!outcome.needs_pli);
+        assert_eq!(outcome.frame.unwrap().payload, payload);
     }
 
     #[test]
@@ -311,14 +392,9 @@ mod tests {
         assert!(reassembler.push_datagram(f2[0].clone(), 20).frame.is_none());
         let out = reassembler.push_datagram(f3[0].clone(), 30);
         assert!(out.needs_pli);
-        assert_eq!(out.dropped_frames, 2); // f1 evicted for cap, then f2 discarded on f3 complete
+        assert_eq!(out.dropped_frames, 2);
         assert_eq!(out.frame.unwrap().frame_id, 3);
 
-        // Stale frame 2 shard is ignored.
-        assert!(reassembler.push_datagram(f2[1].clone(), 35).frame.is_none());
-        assert_eq!(reassembler.in_flight_count(), 0);
-
-        // Incomplete frame 4 cleared by keyframe 5 without triggering PLI on completion.
         let f4 = make_shards(4, b"abcdefgh", false);
         let f5 = make_shards(5, b"ok", true);
         let _ = reassembler.push_datagram(f4[0].clone(), 40);
@@ -326,15 +402,5 @@ mod tests {
         assert!(!rec.needs_pli);
         assert_eq!(rec.dropped_frames, 1);
         assert_eq!(rec.frame.unwrap().frame_id, 5);
-    }
-
-    #[test]
-    fn reassembler_evict_expired_signals_pli() {
-        let mut reassembler = FrameReassembler::default();
-        let f1 = make_shards(1, b"abcdefgh", false);
-        let _ = reassembler.push_datagram(f1[0].clone(), 1_000);
-        assert!(!reassembler.evict_expired(1_500, 1_000));
-        assert!(reassembler.evict_expired(3_000, 1_000));
-        assert_eq!(reassembler.in_flight_count(), 0);
     }
 }

@@ -1,9 +1,8 @@
 //! QUIC (`quinn`) dual-plane transport running I/O on a dedicated background Tokio runtime.
 
-use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -18,6 +17,7 @@ use crate::handshake::{
     ClientHandshakeConfig, HostHandshakeConfig, NegotiatedSession, build_hello, evaluate_hello,
     validate_hello_ack,
 };
+use crate::quic_queue::{AtomicStats, BoundedRxQueue};
 use crate::tls::{SelfSignedCert, TlsVerificationMode, build_client_config, build_server_config};
 use crate::{PacketTransport, TransportError, TransportStats};
 
@@ -41,102 +41,6 @@ pub struct QuicClientConfig {
 enum ControlWriteItem {
     Message(ControlMessage),
     Flush(std::sync::mpsc::SyncSender<()>),
-}
-
-#[derive(Default)]
-struct AtomicStats {
-    media_sent: AtomicU64,
-    media_received: AtomicU64,
-    control_sent: AtomicU64,
-    control_received: AtomicU64,
-}
-
-impl AtomicStats {
-    fn snapshot(&self, conn: &quinn::Connection) -> TransportStats {
-        let rtt_us = u32::try_from(conn.rtt().as_micros()).unwrap_or(u32::MAX);
-        TransportStats {
-            rtt_us,
-            media_sent: self.media_sent.load(Ordering::Relaxed),
-            media_received: self.media_received.load(Ordering::Relaxed),
-            control_sent: self.control_sent.load(Ordering::Relaxed),
-            control_received: self.control_received.load(Ordering::Relaxed),
-        }
-    }
-}
-
-struct BoundedQueueState<T> {
-    items: VecDeque<T>,
-    closed: bool,
-}
-
-struct BoundedRxQueue<T> {
-    capacity: usize,
-    drop_oldest: bool,
-    state: Mutex<BoundedQueueState<T>>,
-    ready: Condvar,
-}
-
-impl<T> BoundedRxQueue<T> {
-    fn new(capacity: usize, drop_oldest: bool) -> Self {
-        Self {
-            capacity,
-            drop_oldest,
-            state: Mutex::new(BoundedQueueState {
-                items: VecDeque::with_capacity(capacity),
-                closed: false,
-            }),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn push(&self, item: T) -> bool {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.closed {
-            return false;
-        }
-        if guard.items.len() >= self.capacity {
-            if self.drop_oldest {
-                let _ = guard.items.pop_front();
-            } else {
-                return false;
-            }
-        }
-        guard.items.push_back(item);
-        self.ready.notify_one();
-        true
-    }
-
-    fn try_pop(&self) -> Result<Option<T>, TransportError> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(item) = guard.items.pop_front() {
-            return Ok(Some(item));
-        }
-        if guard.closed {
-            return Err(TransportError::ConnectionClosed);
-        }
-        Ok(None)
-    }
-
-    fn pop_timeout(&self, timeout: Duration) -> Result<Option<T>, TransportError> {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mut guard, _) = self
-            .ready
-            .wait_timeout_while(guard, timeout, |s| s.items.is_empty() && !s.closed)
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(item) = guard.items.pop_front() {
-            return Ok(Some(item));
-        }
-        if guard.closed {
-            return Err(TransportError::ConnectionClosed);
-        }
-        Ok(None)
-    }
-
-    fn close(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.closed = true;
-        self.ready.notify_all();
-    }
 }
 
 /// Cloneable handle for sending unreliable media datagrams from a dedicated OS thread.

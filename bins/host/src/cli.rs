@@ -16,6 +16,12 @@ pub struct HostOptions {
     pub codec: VideoCodec,
     /// Target encoder bitrate in kilobits per second.
     pub bitrate_kbps: u32,
+    /// Minimum ABR target bitrate in kilobits per second.
+    pub min_bitrate_kbps: u32,
+    /// Maximum ABR target bitrate in kilobits per second.
+    pub max_bitrate_kbps: u32,
+    /// Enable adaptive Cauchy Reed-Solomon FEC parity shards.
+    pub fec_enabled: bool,
     /// Target capture/encode frame rate.
     pub target_fps: u32,
     /// DXGI monitor output index.
@@ -31,6 +37,9 @@ impl Default for HostOptions {
             token: "rustdesk-dev".to_owned(),
             codec: VideoCodec::Hevc,
             bitrate_kbps: 8_000,
+            min_bitrate_kbps: 500,
+            max_bitrate_kbps: 20_000,
+            fec_enabled: true,
             target_fps: 60,
             output_index: 0,
             once: false,
@@ -73,6 +82,17 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<HostOptions
                     opts.bitrate_kbps = val.max(100);
                 }
             }
+            "--min-bitrate" => {
+                if let Some(val) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
+                    opts.min_bitrate_kbps = val.max(100);
+                }
+            }
+            "--max-bitrate" => {
+                if let Some(val) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
+                    opts.max_bitrate_kbps = val.max(100);
+                }
+            }
+            "--no-fec" => opts.fec_enabled = false,
             "--fps" => {
                 if let Some(val) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
                     opts.target_fps = val.clamp(1, 240);
@@ -106,6 +126,11 @@ mod tests {
             "h264",
             "--bitrate",
             "50",
+            "--min-bitrate",
+            "300",
+            "--max-bitrate",
+            "15000",
+            "--no-fec",
             "--fps",
             "500",
             "--output",
@@ -119,6 +144,9 @@ mod tests {
         assert_eq!(opts.token, "secret");
         assert_eq!(opts.codec, VideoCodec::H264);
         assert_eq!(opts.bitrate_kbps, 100);
+        assert_eq!(opts.min_bitrate_kbps, 300);
+        assert_eq!(opts.max_bitrate_kbps, 15_000);
+        assert!(!opts.fec_enabled);
         assert_eq!(opts.target_fps, 240);
         assert_eq!(opts.output_index, 1);
         assert!(opts.once);

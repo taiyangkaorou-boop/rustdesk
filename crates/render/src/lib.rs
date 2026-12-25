@@ -3,12 +3,16 @@
 //! Milestone M2 will implement the lightweight dual-plane NV12 HLSL Pixel Shader renderer
 //! with waitable swap chains (`MaxFrameLatency = 1`) and optional cursor/HUD overlay.
 
+mod cursor_bitmap;
 mod error;
 mod input_bridge;
 mod layout;
 #[cfg(target_os = "windows")]
 mod win32;
 
+pub use cursor_bitmap::{
+    ConvertedCursorRgba, CursorNdcRect, compute_cursor_ndc_rect, convert_cursor_to_bgra,
+};
 pub use error::RenderError;
 pub use input_bridge::{
     keyboard_event_from_scancode, normalize_window_point, scale_line_wheel_delta,
@@ -21,7 +25,7 @@ use protocol::{CursorPosition, CursorShape, FrameTimings};
 #[cfg(target_os = "windows")]
 pub use win32::{
     D3d11Renderer, RenderWindowConfig, RenderWindowHandle, RenderWindowHooks, run_render_window,
-    run_render_window_with_input, verify_nv12_shaders_compile,
+    run_render_window_with_input, verify_cursor_shaders_compile, verify_nv12_shaders_compile,
 };
 
 /// Color matrix used by the dual-plane NV12 HLSL Pixel Shader.

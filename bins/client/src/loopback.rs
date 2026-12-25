@@ -154,6 +154,7 @@ mod runner {
                 present_mode: options.present_mode,
                 color_space: ColorSpace::Bt709Limited,
             },
+            hide_local_cursor: false,
         };
 
         let decode_handle_slot: Arc<Mutex<Option<thread::JoinHandle<()>>>> =

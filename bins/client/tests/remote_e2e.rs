@@ -225,3 +225,103 @@ fn remote_e2e_quic_media_cursor_pli_and_input_round_trip() {
     assert_eq!(remaining_keys, 0);
     assert!(flags_ok);
 }
+
+fn verify_fec_recovery() -> Result<(), TransportError> {
+    let packetizer = MediaPacketizer::new(64);
+    let payload = Bytes::from((0..300u32).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    let mut shards = Vec::new();
+    packetizer.packetize_video_with_fec(
+        VideoPacketMetadata {
+            codec: VideoCodec::Hevc,
+            frame_id: 1,
+            capture_ts_us: 1_000,
+            is_keyframe: true,
+            is_intra_refresh: false,
+        },
+        payload.clone(),
+        2,
+        &mut shards,
+    )?;
+    let mut reassembler = FrameReassembler::default();
+    let mut recovered = None;
+    for (idx, shard) in shards.into_iter().enumerate() {
+        if idx == 0 || idx == 2 {
+            continue;
+        }
+        let out = reassembler.push_datagram(shard, 2_000 + idx as u64);
+        assert!(!out.needs_pli);
+        if let Some(frame) = out.frame {
+            assert!(out.fec_recovered);
+            recovered = Some(frame);
+        }
+    }
+    let frame = recovered.ok_or(TransportError::Timeout)?;
+    assert_eq!(frame.payload, payload);
+    Ok(())
+}
+
+#[test]
+fn remote_m4_weaknet_abr_fec_pli_and_cursor_closed_loop() {
+    use codec::{AbrConfig, AbrController, RecoveryConfig, RecoveryController};
+    use protocol::QosFeedback;
+    use render::{ViewportF32, compute_cursor_ndc_rect, convert_cursor_to_bgra};
+
+    verify_fec_recovery().unwrap();
+
+    let mut abr = AbrController::new(AbrConfig::default()).unwrap();
+    let high_loss = QosFeedback {
+        rtt_us: 40_000,
+        loss_rate_ppm: 120_000,
+        recv_bitrate_kbps: 4_000,
+        decode_time_us: 3_000,
+        jitter_us: 2_000,
+        last_rendered_frame_id: 1,
+    };
+    let reduced = abr.on_feedback(&high_loss, 1_000_000);
+    assert!(reduced.bitrate_changed && reduced.target_bitrate_kbps < 8_000);
+
+    let mut recovery = RecoveryController::new(RecoveryConfig::default());
+    assert!(recovery.on_pli_request(
+        KeyFrameRequest {
+            reason: PliReason::Initial,
+            last_good_frame_id: 0,
+        },
+        0
+    ));
+    assert!(recovery.take_force_idr(0));
+    assert!(!recovery.on_pli_request(
+        KeyFrameRequest {
+            reason: PliReason::PacketLoss,
+            last_good_frame_id: 1,
+        },
+        10_000
+    ));
+    assert!(!recovery.take_force_idr(50_000));
+    assert!(recovery.take_force_idr(300_000));
+
+    let shape = CursorShape {
+        shape_hash: 7,
+        descriptor: CursorShapeDescriptor {
+            format: CursorPixelFormat::Monochrome,
+            width: 8,
+            height: 2,
+            hotspot_x: 0,
+            hotspot_y: 0,
+        },
+        bitmap: Bytes::from_static(&[0b0111_1111, 0b1000_0000]),
+    };
+    let bgra = convert_cursor_to_bgra(&shape).unwrap();
+    let vp = ViewportF32 {
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+    };
+    let pos = CursorPosition {
+        x_norm: 32_768,
+        y_norm: 32_768,
+        visible: true,
+        shape_hash: 7,
+    };
+    assert!(compute_cursor_ndc_rect((1920, 1080), vp, (1920, 1080), pos, &bgra).is_some());
+}

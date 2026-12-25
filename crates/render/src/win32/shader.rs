@@ -83,8 +83,75 @@ float4 ps_main(VsOut input) : SV_Target
 
 /// Compiles the embedded vertex and pixel shaders into DXBC bytecode.
 pub(crate) fn compile_nv12_shaders() -> Result<(Vec<u8>, Vec<u8>), RenderError> {
-    let vs = compile_stage(s!("vs_main"), s!("vs_5_0"))?;
-    let ps = compile_stage(s!("ps_main"), s!("ps_5_0"))?;
+    let vs = compile_stage(
+        NV12_SHADER_HLSL,
+        s!("nv12_render.hlsl"),
+        s!("vs_main"),
+        s!("vs_5_0"),
+    )?;
+    let ps = compile_stage(
+        NV12_SHADER_HLSL,
+        s!("nv12_render.hlsl"),
+        s!("ps_main"),
+        s!("ps_5_0"),
+    )?;
+    Ok((vs, ps))
+}
+
+const CURSOR_SHADER_HLSL: &[u8] = br#"
+cbuffer CursorParams : register(b0)
+{
+    float4 ndc_rect; // (left, top, right, bottom)
+};
+
+Texture2D<float4> tex_cursor : register(t0);
+SamplerState      linear_sampler : register(s0);
+
+struct VsOut
+{
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+VsOut vs_cursor(uint vertex_id : SV_VertexID)
+{
+    static const float2 CORNERS[6] = {
+        float2(0.0, 0.0),
+        float2(1.0, 0.0),
+        float2(0.0, 1.0),
+        float2(0.0, 1.0),
+        float2(1.0, 0.0),
+        float2(1.0, 1.0),
+    };
+    float2 uv = CORNERS[vertex_id];
+    float x = lerp(ndc_rect.x, ndc_rect.z, uv.x);
+    float y = lerp(ndc_rect.y, ndc_rect.w, uv.y);
+    VsOut output;
+    output.pos = float4(x, y, 0.0, 1.0);
+    output.uv = uv;
+    return output;
+}
+
+float4 ps_cursor(VsOut input) : SV_Target
+{
+    return tex_cursor.Sample(linear_sampler, input.uv);
+}
+"#;
+
+/// Compiles the embedded alpha-blended cursor overlay shaders into DXBC bytecode.
+pub(crate) fn compile_cursor_shaders() -> Result<(Vec<u8>, Vec<u8>), RenderError> {
+    let vs = compile_stage(
+        CURSOR_SHADER_HLSL,
+        s!("cursor_overlay.hlsl"),
+        s!("vs_cursor"),
+        s!("vs_5_0"),
+    )?;
+    let ps = compile_stage(
+        CURSOR_SHADER_HLSL,
+        s!("cursor_overlay.hlsl"),
+        s!("ps_cursor"),
+        s!("ps_5_0"),
+    )?;
     Ok((vs, ps))
 }
 
@@ -97,18 +164,29 @@ pub fn verify_nv12_shaders_compile() -> Result<(), RenderError> {
     Ok(())
 }
 
+/// Verifies that the embedded cursor overlay HLSL shaders compile cleanly via `D3DCompile`.
+///
+/// # Errors
+/// Returns [`RenderError::Platform`] if shader compilation fails.
+pub fn verify_cursor_shaders_compile() -> Result<(), RenderError> {
+    let _ = compile_cursor_shaders()?;
+    Ok(())
+}
+
 fn compile_stage(
+    source: &[u8],
+    name: windows_core::PCSTR,
     entry: windows_core::PCSTR,
     target: windows_core::PCSTR,
 ) -> Result<Vec<u8>, RenderError> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: `NV12_SHADER_HLSL` is a static byte slice and entry/target are static ASCII strings.
+    // SAFETY: `source` is a valid HLSL byte slice and name/entry/target are static ASCII strings.
     let res = unsafe {
         D3DCompile(
-            NV12_SHADER_HLSL.as_ptr().cast::<c_void>(),
-            NV12_SHADER_HLSL.len(),
-            s!("nv12_render.hlsl"),
+            source.as_ptr().cast::<c_void>(),
+            source.len(),
+            name,
             None,
             None,
             entry,

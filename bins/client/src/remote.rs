@@ -21,7 +21,7 @@ mod runner {
         RenderWindowHooks, run_render_window_with_input,
     };
     use transport::{
-        ClientHandshakeConfig, FrameReassembler, PacketTransport, QuicClientConfig,
+        ClientHandshakeConfig, FrameReassembler, PacketTransport, QosTracker, QuicClientConfig,
         QuicControlSender, QuicTransport, TlsVerificationMode, decode_cursor_datagram,
         parse_fingerprint_hex, payload_type_to_codec,
     };
@@ -48,6 +48,7 @@ mod runner {
     struct DecodeState {
         decoder: MfVideoDecoder,
         reassembler: FrameReassembler,
+        qos_tracker: QosTracker,
         last_pli: Instant,
         last_good_frame_id: u32,
     }
@@ -73,7 +74,9 @@ mod runner {
         let hs_cfg = ClientHandshakeConfig {
             auth_token: options.token.clone(),
             preferred_codecs: preferred,
-            features: FeatureFlags::INTRA_REFRESH.union(FeatureFlags::CURSOR_SHAPE),
+            features: FeatureFlags::INTRA_REFRESH
+                .union(FeatureFlags::CURSOR_SHAPE)
+                .union(FeatureFlags::FEC),
             display_hint: DisplayConfig {
                 monitor_id: 0,
                 width: 1920,
@@ -103,7 +106,7 @@ mod runner {
         let shutdown = Arc::new(AtomicBool::new(false));
         let render_cfg = RenderWindowConfig {
             title: format!(
-                "RustDesk-Next M3 Remote ({:?} {}x{})",
+                "RustDesk-Next M4 Remote ({:?} {}x{})",
                 session.codec, session.display.width, session.display.height
             ),
             render: RenderConfig {
@@ -112,6 +115,7 @@ mod runner {
                 present_mode: options.present_mode,
                 color_space: ColorSpace::Bt709Limited,
             },
+            hide_local_cursor: true,
         };
 
         let media_handles = Arc::new(std::sync::Mutex::new(Vec::<thread::JoinHandle<()>>::new()));
@@ -204,6 +208,7 @@ mod runner {
         let mut state = DecodeState {
             decoder,
             reassembler: FrameReassembler::default(),
+            qos_tracker: QosTracker::default(),
             last_pli: Instant::now() - PLI_DEBOUNCE,
             last_good_frame_id: 0,
         };
@@ -211,7 +216,12 @@ mod runner {
         let mut ping_seq = 0u64;
 
         while !ctx.shutdown.load(Ordering::Acquire) {
-            drain_control(&mut ctx);
+            drain_control(&mut ctx, &mut state.qos_tracker);
+            if let Some(qos) = state.qos_tracker.poll_feedback(monotonic_now_us()) {
+                let _ = ctx
+                    .control_tx
+                    .try_send_control(ControlMessage::QosFeedback(qos));
+            }
             if last_ping.elapsed() >= Duration::from_secs(2) {
                 last_ping = Instant::now();
                 ping_seq = ping_seq.wrapping_add(1);
@@ -271,10 +281,16 @@ mod runner {
         state: &mut DecodeState,
         datagram: protocol::MediaDatagram,
     ) {
-        let outcome = state
-            .reassembler
-            .push_datagram(datagram, monotonic_now_us());
+        let recv_ts_us = monotonic_now_us();
+        let data_shards = datagram.header().data_shards;
+        state.qos_tracker.on_datagram(
+            datagram.capture_ts_us(),
+            recv_ts_us,
+            datagram.payload().len(),
+        );
+        let outcome = state.reassembler.push_datagram(datagram, recv_ts_us);
         if outcome.needs_pli {
+            state.qos_tracker.on_frame_outcome(data_shards, 1, false);
             send_pli(
                 &ctx.control_tx,
                 &mut state.last_pli,
@@ -285,6 +301,11 @@ mod runner {
         let Some(frame) = outcome.frame else {
             return;
         };
+        state.qos_tracker.on_frame_outcome(
+            data_shards,
+            u16::from(outcome.fec_recovered),
+            outcome.fec_recovered,
+        );
         let is_keyframe = frame.flags.is_keyframe();
         if is_keyframe {
             let _ = state.decoder.reset();
@@ -301,6 +322,12 @@ mod runner {
         match state.decoder.decode(&encoded) {
             Ok(Some(decoded)) => {
                 state.last_good_frame_id = decoded.frame_id;
+                let decode_us = decoded
+                    .decode_done_ts_us
+                    .saturating_sub(frame.recv_ts_us)
+                    .min(u64::from(u32::MAX)) as u32;
+                state.qos_tracker.on_decode_time(decode_us);
+                state.qos_tracker.on_frame_rendered(decoded.frame_id);
                 let timings = FrameTimings {
                     capture_ts_us: encoded.capture_ts_us,
                     encode_done_ts_us: frame.recv_ts_us,
@@ -332,7 +359,7 @@ mod runner {
         }
     }
 
-    fn drain_control(ctx: &mut MediaCtx) {
+    fn drain_control(ctx: &mut MediaCtx, qos_tracker: &mut QosTracker) {
         while let Ok(Some(msg)) = ctx.transport.try_recv_control() {
             match msg {
                 ControlMessage::CursorShape(shape) => ctx.window.update_cursor_shape(shape),
@@ -340,7 +367,10 @@ mod runner {
                     ctx.window.set_remote_frame_size(cfg.width, cfg.height);
                 }
                 ControlMessage::Pong(pong) => {
-                    let rtt_us = monotonic_now_us().saturating_sub(pong.echoed_sent_ts_us);
+                    let rtt_us = monotonic_now_us()
+                        .saturating_sub(pong.echoed_sent_ts_us)
+                        .min(u64::from(u32::MAX)) as u32;
+                    qos_tracker.on_rtt_us(rtt_us);
                     tracing::trace!(seq = pong.seq, rtt_us, "control ping/pong RTT");
                 }
                 ControlMessage::Disconnect | ControlMessage::SessionError { .. } => {

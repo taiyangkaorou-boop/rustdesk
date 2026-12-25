@@ -7,6 +7,7 @@ use protocol::{
 };
 
 use crate::TransportError;
+use crate::fec::{FEC_PARITY_TRAILER_LEN, MAX_FEC_TOTAL_SHARDS, fec_encode_parity};
 
 /// Metadata attached to every shard of a packetized encoded video frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +78,7 @@ impl MediaPacketizer {
         self.max_payload = max_payload.clamp(1, MAX_DATAGRAM_PAYLOAD);
     }
 
-    /// Packetizes an encoded video bitstream into zero-copy shards appended into `out`.
+    /// Packetizes an encoded video bitstream into zero-copy shards without FEC parity.
     ///
     /// Clears `out` first so callers can reuse the backing allocation across frames.
     ///
@@ -90,18 +91,45 @@ impl MediaPacketizer {
         payload: Bytes,
         out: &mut Vec<MediaDatagram>,
     ) -> Result<(), TransportError> {
+        self.packetize_video_with_fec(meta, payload, 0, out)
+    }
+
+    /// Packetizes an encoded video bitstream into zero-copy data shards plus optional FEC parity
+    /// shards (`parity_shards = 0` takes the zero-overhead fast path).
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] if the payload is empty, exceeds shard limits, or FEC fails.
+    pub fn packetize_video_with_fec(
+        &self,
+        meta: VideoPacketMetadata,
+        payload: Bytes,
+        requested_parity: u16,
+        out: &mut Vec<MediaDatagram>,
+    ) -> Result<(), TransportError> {
         out.clear();
         if payload.is_empty() {
             return Err(TransportError::InvalidConfig {
                 reason: "video frame payload must not be empty".to_owned(),
             });
         }
-        let shard_count = payload.len().div_ceil(self.max_payload);
+
+        let effective_max = if requested_parity > 0 && self.max_payload > FEC_PARITY_TRAILER_LEN {
+            self.max_payload - FEC_PARITY_TRAILER_LEN
+        } else {
+            self.max_payload
+        };
+        let shard_count = payload.len().div_ceil(effective_max);
         let data_shards =
             u16::try_from(shard_count).map_err(|_| TransportError::DatagramTooLarge {
                 size: payload.len(),
-                max: usize::from(u16::MAX) * self.max_payload,
+                max: usize::from(u16::MAX) * effective_max,
             })?;
+        let active_parity = if requested_parity > 0 && shard_count < MAX_FEC_TOTAL_SHARDS {
+            let max_by_gf = (MAX_FEC_TOTAL_SHARDS - shard_count) as u16;
+            requested_parity.min(max_by_gf)
+        } else {
+            0
+        };
 
         let mut base_flags = MediaFlags::empty();
         if meta.is_keyframe {
@@ -110,24 +138,18 @@ impl MediaPacketizer {
         if meta.is_intra_refresh {
             base_flags = base_flags.union(MediaFlags::INTRA_REFRESH);
         }
-
         let payload_type = codec_to_payload_type(meta.codec);
-        out.reserve(shard_count);
+
+        out.reserve(shard_count + usize::from(active_parity));
         for shard_idx in 0..shard_count {
-            let start = shard_idx * self.max_payload;
-            let end = (start + self.max_payload).min(payload.len());
+            let start = shard_idx * effective_max;
+            let end = (start + effective_max).min(payload.len());
             let slice = payload.slice(start..end);
-            let is_last = shard_idx + 1 == shard_count;
-            let flags = if is_last {
+            let flags = if shard_idx + 1 == shard_count {
                 base_flags.union(MediaFlags::END_OF_FRAME)
             } else {
                 base_flags
             };
-            let payload_len =
-                u16::try_from(slice.len()).map_err(|_| TransportError::DatagramTooLarge {
-                    size: slice.len(),
-                    max: self.max_payload,
-                })?;
             let header = MediaHeader {
                 version_major: CURRENT_PROTOCOL_VERSION.major,
                 flags,
@@ -135,11 +157,60 @@ impl MediaPacketizer {
                 frame_id: meta.frame_id,
                 shard_index: u16::try_from(shard_idx).unwrap_or(u16::MAX),
                 data_shards,
-                parity_shards: 0,
-                payload_len,
+                parity_shards: active_parity,
+                payload_len: u16::try_from(slice.len()).map_err(|_| {
+                    TransportError::DatagramTooLarge {
+                        size: slice.len(),
+                        max: self.max_payload,
+                    }
+                })?,
                 capture_ts_us: meta.capture_ts_us,
             };
             out.push(MediaDatagram::new(header, slice)?);
+        }
+
+        if active_parity > 0 {
+            self.append_parity_shards(meta, data_shards, active_parity, out)?;
+        }
+        Ok(())
+    }
+
+    fn append_parity_shards(
+        &self,
+        meta: VideoPacketMetadata,
+        data_shards: u16,
+        active_parity: u16,
+        out: &mut Vec<MediaDatagram>,
+    ) -> Result<(), TransportError> {
+        let mut base_flags = MediaFlags::empty();
+        if meta.is_keyframe {
+            base_flags = base_flags.union(MediaFlags::KEYFRAME);
+        }
+        if meta.is_intra_refresh {
+            base_flags = base_flags.union(MediaFlags::INTRA_REFRESH);
+        }
+        let payload_type = codec_to_payload_type(meta.codec);
+        let data_refs: Vec<&[u8]> = out.iter().map(|dg| dg.payload().as_ref()).collect();
+        let parity_bytes = fec_encode_parity(&data_refs, usize::from(active_parity))?;
+        let parity_flags = base_flags.union(MediaFlags::FEC_PARITY);
+        for (p_idx, bytes) in parity_bytes.into_iter().enumerate() {
+            let payload_len =
+                u16::try_from(bytes.len()).map_err(|_| TransportError::DatagramTooLarge {
+                    size: bytes.len(),
+                    max: self.max_payload,
+                })?;
+            let header = MediaHeader {
+                version_major: CURRENT_PROTOCOL_VERSION.major,
+                flags: parity_flags,
+                payload_type,
+                frame_id: meta.frame_id,
+                shard_index: data_shards + p_idx as u16,
+                data_shards,
+                parity_shards: active_parity,
+                payload_len,
+                capture_ts_us: meta.capture_ts_us,
+            };
+            out.push(MediaDatagram::new(header, bytes)?);
         }
         Ok(())
     }
@@ -208,13 +279,38 @@ mod tests {
         assert!(shards[2].header().flags.is_end_of_frame());
         assert_eq!(shards[2].payload().as_ref(), b"89");
 
-        // Exact multiple check.
         let exact = Bytes::from_static(b"abcdefgh");
         packetizer
             .packetize_video(meta, exact, &mut shards)
             .unwrap();
         assert_eq!(shards.len(), 2);
         assert!(shards[1].header().flags.is_end_of_frame());
+    }
+
+    #[test]
+    fn packetizer_with_fec_respects_mtu_and_sets_parity_flags() {
+        let packetizer = MediaPacketizer::new(10);
+        let meta = VideoPacketMetadata {
+            codec: VideoCodec::Hevc,
+            frame_id: 5,
+            capture_ts_us: 50,
+            is_keyframe: true,
+            is_intra_refresh: false,
+        };
+        let payload = Bytes::from_static(b"0123456789abcdef123");
+        let mut shards = Vec::new();
+        packetizer
+            .packetize_video_with_fec(meta, payload, 2, &mut shards)
+            .unwrap();
+
+        // Effective data shard max = 10 - 2 = 8 bytes => 3 data + 2 parity shards.
+        assert_eq!(shards.len(), 5);
+        assert!(shards.iter().all(|s| s.payload().len() <= 10));
+        assert!(!shards[2].header().flags.is_fec_parity());
+        assert!(shards[2].header().flags.is_end_of_frame());
+        assert!(shards[3].header().flags.is_fec_parity());
+        assert_eq!(shards[3].header().shard_index, 3);
+        assert_eq!(shards[4].header().shard_index, 4);
     }
 
     #[test]

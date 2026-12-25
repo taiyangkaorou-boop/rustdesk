@@ -31,6 +31,8 @@ pub struct RenderWindowConfig {
     pub title: String,
     /// Initial D3D11 renderer configuration.
     pub render: RenderConfig,
+    /// Hide the local OS pointer when rendering the remote cursor overlay independently.
+    pub hide_local_cursor: bool,
 }
 
 /// Cross-thread command delivered to the STA `winit` event loop.
@@ -141,10 +143,14 @@ where
     I: FnMut(InputEvent) + 'static,
 {
     fn present_latest(&mut self) {
-        let Some(frame) = self.frame_slot.try_take() else {
+        let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        let Some(renderer) = self.renderer.as_mut() else {
+        let Some(frame) = self.frame_slot.try_take() else {
+            if let Err(RenderError::DeviceLost) = renderer.present_cursor_only() {
+                tracing::error!("D3D11 device lost during cursor redraw; requesting shutdown");
+                self.shutdown.store(true, Ordering::Release);
+            }
             return;
         };
         let render_frame = RenderFrame {
@@ -297,6 +303,9 @@ where
 
         match D3d11Renderer::new(self.device.clone(), hwnd, render_cfg) {
             Ok(renderer) => {
+                if self.config.hide_local_cursor {
+                    window.set_cursor_visible(false);
+                }
                 self.renderer = Some(renderer);
                 self.window = Some(window);
                 if let Some(callback) = self.on_ready.take() {
@@ -327,10 +336,16 @@ where
                 if let Some(renderer) = self.renderer.as_mut() {
                     let _ = renderer.update_cursor_position(pos);
                 }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
             }
             WindowCommand::CursorShape(shape) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     let _ = renderer.update_cursor_shape(&shape);
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
                 }
             }
             WindowCommand::RemoteFrameSize { width, height } => {

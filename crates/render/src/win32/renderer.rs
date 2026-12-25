@@ -31,6 +31,7 @@ use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows_core::Interface;
 
 use crate::layout::{CursorShapeCache, compute_letterbox_viewport};
+use crate::win32::cursor_overlay::CursorOverlay;
 use crate::win32::shader::compile_nv12_shaders;
 use crate::{
     ColorSpace, PresentMode, PresentStats, RenderConfig, RenderError, RenderFrame, VideoRenderer,
@@ -81,8 +82,11 @@ pub struct D3d11Renderer {
     sampler: ID3D11SamplerState,
     params_buffer: ID3D11Buffer,
     nv12_copy_cache: Option<CopyNv12Cache>,
+    cursor_overlay: CursorOverlay,
     cursor_cache: CursorShapeCache,
     last_cursor_pos: Option<CursorPosition>,
+    last_frame_color_space: ColorSpace,
+    cursor_dirty: bool,
 }
 
 impl D3d11Renderer {
@@ -111,6 +115,7 @@ impl D3d11Renderer {
         let (vertex_shader, pixel_shader) = create_shaders(&device, &vs_bytes, &ps_bytes)?;
         let sampler = create_linear_sampler(&device)?;
         let params_buffer = create_params_buffer(&device)?;
+        let cursor_overlay = CursorOverlay::new(&device)?;
 
         Ok(Self {
             device,
@@ -128,9 +133,68 @@ impl D3d11Renderer {
             sampler,
             params_buffer,
             nv12_copy_cache: None,
+            cursor_overlay,
             cursor_cache: CursorShapeCache::default(),
             last_cursor_pos: None,
+            last_frame_color_space: config.color_space,
+            cursor_dirty: false,
         })
+    }
+
+    /// Re-presents the cached GPU desktop texture with the updated cursor overlay (zero CPU
+    /// readback and zero video re-encoding on mouse movement).
+    ///
+    /// # Errors
+    /// Returns [`RenderError`] on device loss or swap-chain present failure.
+    pub fn present_cursor_only(&mut self) -> Result<bool, RenderError> {
+        if !self.cursor_dirty {
+            return Ok(false);
+        }
+        let Some(cache) = &self.nv12_copy_cache else {
+            return Ok(false);
+        };
+        let rtv = self.rtv.as_ref().ok_or(RenderError::SwapChainOutOfDate)?;
+        self.draw_nv12(
+            rtv,
+            [cache.srv_y.clone(), cache.srv_uv.clone()],
+            (cache.width, cache.height),
+            self.last_frame_color_space,
+        );
+        self.draw_cursor_if_visible(rtv, (cache.width, cache.height));
+        self.present_back_buffer()?;
+        self.cursor_dirty = false;
+        Ok(true)
+    }
+
+    fn draw_cursor_if_visible(&self, rtv: &ID3D11RenderTargetView, frame_size: (u32, u32)) {
+        let Some(pos) = self.last_cursor_pos else {
+            return;
+        };
+        let video_vp =
+            compute_letterbox_viewport(self.width, self.height, frame_size.0, frame_size.1);
+        self.cursor_overlay.draw(
+            &self.context,
+            rtv,
+            &self.sampler,
+            (self.width, self.height),
+            video_vp,
+            frame_size,
+            pos,
+        );
+    }
+
+    fn present_back_buffer(&self) -> Result<(), RenderError> {
+        let (sync_interval, flags) = match self.present_mode {
+            PresentMode::LowLatencyTearing if self.allow_tearing => (0, DXGI_PRESENT_ALLOW_TEARING),
+            PresentMode::LowLatencyTearing => (0, DXGI_PRESENT(0)),
+            PresentMode::Vsync => (1, DXGI_PRESENT(0)),
+        };
+        // SAFETY: Presents back buffer 0 with configured tearing/vsync mode.
+        let hr = unsafe { self.swap_chain.Present(sync_interval, flags) };
+        if hr.is_err() {
+            return Err(map_dxgi_error(hr, "IDXGISwapChain::Present"));
+        }
+        Ok(())
     }
 
     /// Returns the most recently reported cursor position, if any.
@@ -145,7 +209,7 @@ impl D3d11Renderer {
         self.cursor_cache.len()
     }
 
-    fn resolve_nv12_srvs(
+    fn cache_nv12_frame(
         &mut self,
         src_tex: &ID3D11Texture2D,
         subresource_index: u32,
@@ -154,23 +218,8 @@ impl D3d11Renderer {
         // SAFETY: Queries dimensions and bind flags of the valid source texture.
         unsafe { src_tex.GetDesc(&mut desc) };
 
-        if (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0 {
-            let srv_y = create_plane_srv(
-                &self.device,
-                src_tex,
-                subresource_index,
-                DXGI_FORMAT_R8_UNORM,
-            )?;
-            let srv_uv = create_plane_srv(
-                &self.device,
-                src_tex,
-                subresource_index,
-                DXGI_FORMAT_R8G8_UNORM,
-            )?;
-            return Ok((srv_y, srv_uv, desc.Width, desc.Height));
-        }
-
-        // Fallback when a DXVA decoder outputs non-SRV textures: GPU-only VRAM copy (no CPU readback).
+        // GPU-only VRAM copy releases the DXVA decoder surface immediately and allows static
+        // desktop re-compositing whenever the cursor moves.
         let needs_recreate = match &self.nv12_copy_cache {
             Some(cache) => cache.width != desc.Width || cache.height != desc.Height,
             None => true,
@@ -305,20 +354,13 @@ impl VideoRenderer for D3d11Renderer {
             let _ = unsafe { WaitForSingleObjectEx(self.waitable_handle.0, 50, false) };
         }
         let (srv_y, srv_uv, fw, fh) =
-            self.resolve_nv12_srvs(&frame.texture, frame.subresource_index)?;
+            self.cache_nv12_frame(&frame.texture, frame.subresource_index)?;
+        self.last_frame_color_space = frame.color_space;
         let rtv = self.rtv.as_ref().ok_or(RenderError::SwapChainOutOfDate)?;
         self.draw_nv12(rtv, [srv_y, srv_uv], (fw, fh), frame.color_space);
-
-        let (sync_interval, flags) = match self.present_mode {
-            PresentMode::LowLatencyTearing if self.allow_tearing => (0, DXGI_PRESENT_ALLOW_TEARING),
-            PresentMode::LowLatencyTearing => (0, DXGI_PRESENT(0)),
-            PresentMode::Vsync => (1, DXGI_PRESENT(0)),
-        };
-        // SAFETY: Presents back buffer 0 with configured tearing/vsync mode.
-        let hr = unsafe { self.swap_chain.Present(sync_interval, flags) };
-        if hr.is_err() {
-            return Err(map_dxgi_error(hr, "IDXGISwapChain::Present"));
-        }
+        self.draw_cursor_if_visible(rtv, (fw, fh));
+        self.present_back_buffer()?;
+        self.cursor_dirty = false;
         Ok(PresentStats {
             frame_id: frame.frame_id,
             present_ts_us: monotonic_now_us(),
@@ -327,11 +369,21 @@ impl VideoRenderer for D3d11Renderer {
 
     fn update_cursor_shape(&mut self, shape: &CursorShape) -> Result<(), RenderError> {
         self.cursor_cache.insert(shape.clone());
+        let _ = self
+            .cursor_overlay
+            .ensure_shape_uploaded(&self.device, shape);
+        self.cursor_dirty = true;
         Ok(())
     }
 
     fn update_cursor_position(&mut self, pos: CursorPosition) -> Result<(), RenderError> {
         self.last_cursor_pos = Some(pos);
+        if let Some(cached) = self.cursor_cache.get(pos.shape_hash).cloned() {
+            let _ = self
+                .cursor_overlay
+                .ensure_shape_uploaded(&self.device, &cached);
+        }
+        self.cursor_dirty = true;
         Ok(())
     }
 }

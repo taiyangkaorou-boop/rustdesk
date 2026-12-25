@@ -30,13 +30,20 @@
 //! ```
 
 mod error;
+mod fec;
 mod handshake;
 mod packetizer;
+mod qos;
 mod quic;
+mod quic_queue;
 mod reassembler;
 mod tls;
 
 pub use error::TransportError;
+pub use fec::{
+    FEC_PARITY_TRAILER_LEN, FecPolicy, MAX_FEC_TOTAL_SHARDS, fec_encode_parity,
+    fec_reconstruct_data,
+};
 pub use handshake::{
     ClientHandshakeConfig, HostHandshakeConfig, NegotiatedSession, build_hello, evaluate_hello,
     validate_hello_ack,
@@ -45,6 +52,7 @@ pub use packetizer::{
     MediaPacketizer, VideoPacketMetadata, codec_to_payload_type, payload_type_to_codec,
 };
 use protocol::{ControlMessage, MediaDatagram};
+pub use qos::QosTracker;
 pub use quic::{
     QuicClientConfig, QuicControlSender, QuicMediaSender, QuicServerEndpoint, QuicTransport,
 };

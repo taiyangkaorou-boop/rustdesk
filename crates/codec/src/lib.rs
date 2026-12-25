@@ -1,19 +1,44 @@
-//! Color conversion, hardware video encoder, and hardware decoder abstractions.
+//! Color conversion, hardware video encoder, decoder, ABR, and PLI recovery abstractions.
 //!
-//! Hardware D3D11/Media Foundation implementations are scheduled for milestone M2.
 //! Low-latency defaults enforce `b_frames = 0` and prefer HEVC with H.264 fallback.
+//!
+//! # Examples
+//! ```
+//! use codec::{AbrConfig, AbrController};
+//! use protocol::QosFeedback;
+//!
+//! let mut abr = AbrController::new(AbrConfig::default())?;
+//! let initial = abr.current_bitrate_kbps();
+//! let decision = abr.on_feedback(
+//!     &QosFeedback {
+//!         rtt_us: 10_000,
+//!         loss_rate_ppm: 100_000,
+//!         recv_bitrate_kbps: 5_000,
+//!         decode_time_us: 2_000,
+//!         jitter_us: 500,
+//!         last_rendered_frame_id: 1,
+//!     },
+//!     1_000_000,
+//! );
+//! assert!(decision.target_bitrate_kbps < initial);
+//! # Ok::<(), codec::CodecError>(())
+//! ```
 
+mod abr;
 mod error;
 mod nalu;
+mod recovery;
 #[cfg(target_os = "windows")]
 mod win32;
 
+pub use abr::{AbrConfig, AbrController, AbrDecision};
 use bytes::Bytes;
 pub use error::CodecError;
 pub use nalu::{
     NaluSlice, align_even_dimension, has_parameter_sets, is_keyframe_bitstream, parse_annex_b_nalus,
 };
 use protocol::VideoCodec;
+pub use recovery::{RecoveryConfig, RecoveryController};
 #[cfg(target_os = "windows")]
 pub use win32::{
     D3d11ColorConverter, DecodedGpuTexture, MfSessionGuard, MfVideoDecoder, MfVideoEncoder,
