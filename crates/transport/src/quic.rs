@@ -21,7 +21,7 @@ use crate::quic_queue::{AtomicStats, BoundedRxQueue};
 use crate::tls::{SelfSignedCert, TlsVerificationMode, build_client_config, build_server_config};
 use crate::{PacketTransport, TransportError, TransportStats};
 
-const MEDIA_RX_CAPACITY: usize = 256;
+const MEDIA_RX_CAPACITY: usize = 2048;
 const CONTROL_QUEUE_CAPACITY: usize = 256;
 const CONTROL_READ_CHUNK: usize = 8 * 1024;
 
@@ -83,9 +83,18 @@ impl QuicMediaSender {
         }
         let bytes = buf.split().freeze();
         drop(buf);
-        self.conn
-            .send_datagram(bytes)
-            .map_err(|_| TransportError::ConnectionClosed)?;
+        self.conn.send_datagram(bytes).map_err(|err| match err {
+            quinn::SendDatagramError::TooLarge => TransportError::DatagramTooLarge {
+                size: encoded_len,
+                max: self.conn.max_datagram_size().unwrap_or(0),
+            },
+            quinn::SendDatagramError::UnsupportedByPeer | quinn::SendDatagramError::Disabled => {
+                TransportError::InvalidConfig {
+                    reason: "QUIC datagrams disabled or unsupported by peer".to_owned(),
+                }
+            }
+            quinn::SendDatagramError::ConnectionLost(_) => TransportError::ConnectionClosed,
+        })?;
         self.stats.media_sent.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

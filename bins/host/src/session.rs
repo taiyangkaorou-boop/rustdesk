@@ -257,6 +257,13 @@ mod runner {
                 return Err(err).context("host handshake failed");
             }
         };
+        tracing::info!(
+            codec = ?negotiated.codec,
+            width = negotiated.display.width,
+            height = negotiated.display.height,
+            features = ?negotiated.features,
+            "host negotiated remote session"
+        );
         let mut abr = init_abr_controller(options, &adaptive)?;
         send_monitor_list(&device, &control_tx);
         let _ = codec_tx.send(negotiated.codec);
@@ -466,21 +473,30 @@ mod runner {
         let Some((mut capturer, requested_codec)) = bootstrap_capture(&ctx) else {
             return;
         };
-        let Ok((mut converter, mut encoder, active_codec)) =
-            init_encoder_parts(&ctx, capturer.output_info(), requested_codec)
-        else {
-            ctx.shutdown.store(true, Ordering::Release);
-            return;
-        };
-        let packetizer = MediaPacketizer::new(ctx.media_tx.max_datagram_payload());
+        let (mut converter, mut encoder, active_codec) =
+            match init_encoder_parts(&ctx, capturer.output_info(), requested_codec) {
+                Ok(parts) => parts,
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        codec = ?requested_codec,
+                        "host encoder initialization failed"
+                    );
+                    ctx.shutdown.store(true, Ordering::Release);
+                    return;
+                }
+            };
+        let mut packetizer = MediaPacketizer::new(ctx.media_tx.max_datagram_payload());
         let fec_policy = FecPolicy {
             enabled: ctx.adaptive.fec_enabled,
+            min_keyframe_parity: 4,
             ..FecPolicy::default()
         };
         let mut cursor_packetizer = MediaPacketizer::new(ctx.media_tx.max_datagram_payload());
         let mut active_bitrate = ctx.adaptive.target_bitrate_kbps.load(Ordering::Acquire);
         let mut shards = Vec::with_capacity(64);
         let mut cursor_seq = 0u32;
+        let mut sent_any_frame = false;
         let timeout_ms = (1_000 / ctx.options.target_fps.max(1)).max(8);
 
         while !ctx.shutdown.load(Ordering::Acquire) {
@@ -502,9 +518,10 @@ mod runner {
                 ctx: &ctx,
                 converter: &mut converter,
                 encoder: &mut encoder,
-                packetizer: &packetizer,
+                packetizer: &mut packetizer,
                 fec_policy: &fec_policy,
                 codec: active_codec,
+                sent_any_frame: &mut sent_any_frame,
             };
             let keep_going = process_host_capture_step(
                 &mut send_ctx,
@@ -594,9 +611,10 @@ mod runner {
         ctx: &'a CaptureCtx,
         converter: &'a mut D3d11ColorConverter,
         encoder: &'a mut MfVideoEncoder,
-        packetizer: &'a MediaPacketizer,
+        packetizer: &'a mut MediaPacketizer,
         fec_policy: &'a FecPolicy,
         codec: VideoCodec,
+        sent_any_frame: &'a mut bool,
     }
 
     enum SendOutcome {
@@ -619,22 +637,38 @@ mod runner {
         force_refresh: bool,
         shards: &mut Vec<protocol::MediaDatagram>,
     ) -> SendOutcome {
-        let Ok(nv12) = s.converter.convert(&frame.texture) else {
-            if force_refresh {
-                relatch_idr(&s.ctx.adaptive);
+        s.packetizer
+            .set_max_payload(s.ctx.media_tx.max_datagram_payload());
+        let nv12 = match s.converter.convert(&frame.texture) {
+            Ok(tex) => tex,
+            Err(err) => {
+                tracing::warn!(error = %err, "host color conversion failed");
+                if force_refresh {
+                    relatch_idr(&s.ctx.adaptive);
+                }
+                return SendOutcome::NoFrameYet;
             }
-            return SendOutcome::NoFrameYet;
         };
         let input = EncodeInput {
             capture_ts_us: frame.capture_ts_us,
             force_keyframe: force_refresh,
             texture: nv12,
         };
-        let Ok(Some(encoded)) = s.encoder.encode(&input) else {
-            if force_refresh {
-                relatch_idr(&s.ctx.adaptive);
+        let encoded = match s.encoder.encode(&input) {
+            Ok(Some(enc)) => enc,
+            Ok(None) => {
+                if force_refresh {
+                    relatch_idr(&s.ctx.adaptive);
+                }
+                return SendOutcome::NoFrameYet;
             }
-            return SendOutcome::NoFrameYet;
+            Err(err) => {
+                tracing::warn!(error = %err, "host encode failed");
+                if force_refresh {
+                    relatch_idr(&s.ctx.adaptive);
+                }
+                return SendOutcome::NoFrameYet;
+            }
         };
         let max_payload = s.packetizer.max_payload().max(1);
         let est_data_shards = encoded.payload.len().div_ceil(max_payload).min(255) as u16;
@@ -675,23 +709,61 @@ mod runner {
     }
 
     fn send_encoded_shards(
-        s: &EncodeSendCtx<'_>,
+        s: &mut EncodeSendCtx<'_>,
         meta: VideoPacketMetadata,
         payload: bytes::Bytes,
         parity_shards: u16,
         shards: &mut Vec<protocol::MediaDatagram>,
     ) -> bool {
-        if s.packetizer
-            .packetize_video_with_fec(meta, payload, parity_shards, shards)
-            .is_err()
+        let payload_len = payload.len();
+        if let Err(err) =
+            s.packetizer
+                .packetize_video_with_fec(meta, payload, parity_shards, shards)
         {
+            tracing::warn!(
+                error = %err,
+                frame_id = meta.frame_id,
+                payload_len,
+                "failed to packetize video frame"
+            );
             return true;
         }
+        let shard_count = shards.len();
         for shard in shards.drain(..) {
-            if s.ctx.media_tx.send_media(shard).is_err() {
-                s.ctx.shutdown.store(true, Ordering::Release);
-                return false;
+            match s.ctx.media_tx.send_media(shard) {
+                Ok(()) => {}
+                Err(transport::TransportError::DatagramTooLarge { size, max }) => {
+                    tracing::warn!(
+                        size,
+                        max,
+                        frame_id = meta.frame_id,
+                        "media datagram exceeded active QUIC MTU; dropping frame"
+                    );
+                    return true;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        frame_id = meta.frame_id,
+                        "host media send failed; ending session"
+                    );
+                    s.ctx.shutdown.store(true, Ordering::Release);
+                    return false;
+                }
             }
+        }
+        if !*s.sent_any_frame {
+            *s.sent_any_frame = true;
+            tracing::info!(
+                frame_id = meta.frame_id,
+                codec = ?meta.codec,
+                bytes = payload_len,
+                shards = shard_count,
+                parity_shards,
+                keyframe = meta.is_keyframe,
+                max_payload = s.packetizer.max_payload(),
+                "host transmitted first video frame"
+            );
         }
         true
     }

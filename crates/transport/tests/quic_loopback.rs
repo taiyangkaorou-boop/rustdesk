@@ -278,3 +278,81 @@ fn simulated_lossy_reordered_channel_triggers_pli_and_recovers_on_idr() {
     assert_eq!(r3.frame.unwrap().payload.as_ref(), b"ccccdddd");
     assert_eq!(r3.dropped_frames, 1);
 }
+
+fn run_large_keyframe_server(
+    server: QuicServerEndpoint,
+    payload_len: usize,
+) -> Result<usize, TransportError> {
+    let Some(mut conn) = server.accept_timeout(Duration::from_secs(5))? else {
+        return Err(TransportError::Timeout);
+    };
+    let _session =
+        conn.perform_host_handshake(&host_handshake("lan-token"), Duration::from_secs(5))?;
+    let packetizer = MediaPacketizer::new(conn.media_sender().max_datagram_payload());
+    let frame_bytes: Vec<u8> = (0..payload_len)
+        .map(|i| ((i.wrapping_mul(31)) % 251) as u8)
+        .collect();
+    let mut shards = Vec::new();
+    packetizer.packetize_video(
+        VideoPacketMetadata {
+            codec: VideoCodec::Hevc,
+            frame_id: 1,
+            capture_ts_us: 100_000,
+            is_keyframe: true,
+            is_intra_refresh: false,
+        },
+        Bytes::from(frame_bytes),
+        &mut shards,
+    )?;
+    let shard_count = shards.len();
+    for shard in shards {
+        conn.send_media(shard)?;
+    }
+    thread::sleep(Duration::from_millis(250));
+    Ok(shard_count)
+}
+
+#[test]
+fn quic_loopback_transfers_large_300kb_keyframe_without_truncation() {
+    const LARGE_IDR_BYTES: usize = 300_000;
+    let server = QuicServerEndpoint::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server.local_addr().unwrap();
+    let fp = server.cert_fingerprint();
+    let server_thread = thread::spawn(move || run_large_keyframe_server(server, LARGE_IDR_BYTES));
+
+    let mut client = transport::QuicTransport::connect(QuicClientConfig {
+        server_addr: addr,
+        server_name: "localhost".to_owned(),
+        tls_mode: TlsVerificationMode::PinnedFingerprint(fp),
+        connect_timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let _session = client
+        .perform_client_handshake(&client_handshake("lan-token"), Duration::from_secs(5))
+        .unwrap();
+
+    let mut reassembler = FrameReassembler::default();
+    let mut got_video = None;
+    for _ in 0..512 {
+        let Some(dg) = client.recv_media_timeout(Duration::from_secs(3)).unwrap() else {
+            break;
+        };
+        if let Some(frame) = reassembler.push_datagram(dg, 110_000).frame {
+            got_video = Some(frame);
+            break;
+        }
+    }
+
+    let shard_count = server_thread.join().unwrap().unwrap();
+    assert!(
+        shard_count > 256,
+        "expected >256 shards for 300KB IDR, got {shard_count}"
+    );
+    let video = got_video.expect("reassembled 300KB IDR keyframe");
+    assert!(video.flags.is_keyframe());
+    assert_eq!(video.payload.len(), LARGE_IDR_BYTES);
+    let expected: Vec<u8> = (0..LARGE_IDR_BYTES)
+        .map(|i| ((i.wrapping_mul(31)) % 251) as u8)
+        .collect();
+    assert_eq!(video.payload.as_ref(), expected.as_slice());
+}

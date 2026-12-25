@@ -14,6 +14,9 @@ use crate::TransportError;
 /// ALPN protocol identifier advertised by both host and client.
 pub const ALPN_PROTOCOL: &[u8] = b"rdx1";
 
+/// Bounded QUIC datagram send/receive buffer size (2 MiB) so large IDR keyframes never truncate.
+const DATAGRAM_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+
 /// Client-side TLS certificate verification policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsVerificationMode {
@@ -130,8 +133,8 @@ fn shared_transport_config() -> Result<Arc<quinn::TransportConfig>, TransportErr
             reason: "invalid idle timeout".to_owned(),
         })?;
     cfg.max_idle_timeout(Some(idle));
-    cfg.datagram_receive_buffer_size(Some(64 * 1024));
-    cfg.datagram_send_buffer_size(64 * 1024);
+    cfg.datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES));
+    cfg.datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES);
     cfg.initial_rtt(Duration::from_millis(20));
     Ok(Arc::new(cfg))
 }

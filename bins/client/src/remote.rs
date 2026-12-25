@@ -32,7 +32,9 @@ mod runner {
     use crate::d3d11_init::create_shared_d3d11_device;
 
     const PLI_DEBOUNCE: Duration = Duration::from_millis(200);
-    const REASSEMBLE_TIMEOUT_US: u64 = 100_000;
+    const REASSEMBLE_TIMEOUT_US: u64 = 250_000;
+    const INITIAL_REASSEMBLE_TIMEOUT_US: u64 = 500_000;
+    const INITIAL_FRAME_PLI_INTERVAL: Duration = Duration::from_millis(1_000);
 
     struct MediaCtx {
         device: ID3D11Device,
@@ -49,10 +51,13 @@ mod runner {
 
     struct DecodeState {
         decoder: MfVideoDecoder,
+        decoder_codec: VideoCodec,
         reassembler: FrameReassembler,
         qos_tracker: QosTracker,
         last_pli: Instant,
         last_good_frame_id: u32,
+        received_any_video_dg: bool,
+        reassembled_any: bool,
         decoded_any: bool,
     }
 
@@ -117,6 +122,13 @@ mod runner {
 
     pub(super) fn run(addr: SocketAddr, options: ClientOptions) -> Result<()> {
         let (transport, session) = connect_and_handshake(addr, &options)?;
+        tracing::info!(
+            codec = ?session.codec,
+            width = session.display.width,
+            height = session.display.height,
+            features = ?session.features,
+            "remote session negotiated"
+        );
         let control_tx = transport.control_sender();
         let device = create_shared_d3d11_device()?;
         let render_slot = Arc::new(LatestSlot::<RenderFrame<DecodedGpuTexture>>::new());
@@ -254,10 +266,13 @@ mod runner {
 
         let mut state = DecodeState {
             decoder,
+            decoder_codec: ctx.codec,
             reassembler: FrameReassembler::default(),
             qos_tracker: QosTracker::default(),
             last_pli: Instant::now() - PLI_DEBOUNCE,
             last_good_frame_id: 0,
+            received_any_video_dg: false,
+            reassembled_any: false,
             decoded_any: false,
         };
         // Request a fresh IDR once the window and DXVA decoder are live.
@@ -303,20 +318,41 @@ mod runner {
         let datagram = match ctx.transport.recv_media_timeout(Duration::from_millis(8)) {
             Ok(Some(dg)) => dg,
             Ok(None) => {
-                if state
-                    .reassembler
-                    .evict_expired(monotonic_now_us(), REASSEMBLE_TIMEOUT_US)
-                {
+                let max_age = if state.decoded_any {
+                    REASSEMBLE_TIMEOUT_US
+                } else {
+                    INITIAL_REASSEMBLE_TIMEOUT_US
+                };
+                if state.reassembler.evict_expired(monotonic_now_us(), max_age) {
+                    tracing::debug!(
+                        decoded_any = state.decoded_any,
+                        "evicted expired incomplete remote video frame; requesting PLI"
+                    );
                     send_pli(
                         &ctx.control_tx,
                         &mut state.last_pli,
                         PliReason::PacketLoss,
                         state.last_good_frame_id,
                     );
+                } else if !state.decoded_any
+                    && state.last_pli.elapsed() >= INITIAL_FRAME_PLI_INTERVAL
+                {
+                    tracing::info!(
+                        received_video_dg = state.received_any_video_dg,
+                        reassembled_frame = state.reassembled_any,
+                        "awaiting first decoded remote frame; re-requesting IDR"
+                    );
+                    send_pli(
+                        &ctx.control_tx,
+                        &mut state.last_pli,
+                        PliReason::Initial,
+                        state.last_good_frame_id,
+                    );
                 }
                 return;
             }
-            Err(_) => {
+            Err(err) => {
+                tracing::info!(error = %err, "remote media stream closed");
                 ctx.shutdown.store(true, Ordering::Release);
                 return;
             }
@@ -371,7 +407,19 @@ mod runner {
         datagram: protocol::MediaDatagram,
     ) {
         let recv_ts_us = monotonic_now_us();
-        let data_shards = datagram.header().data_shards;
+        let header = *datagram.header();
+        let data_shards = header.data_shards;
+        if !state.received_any_video_dg {
+            state.received_any_video_dg = true;
+            tracing::info!(
+                frame_id = header.frame_id,
+                payload_type = ?header.payload_type,
+                data_shards = header.data_shards,
+                parity_shards = header.parity_shards,
+                payload_len = datagram.payload().len(),
+                "received first remote video datagram"
+            );
+        }
         state.qos_tracker.on_datagram(
             datagram.capture_ts_us(),
             recv_ts_us,
@@ -379,6 +427,10 @@ mod runner {
         );
         let outcome = state.reassembler.push_datagram(datagram, recv_ts_us);
         if outcome.needs_pli {
+            tracing::debug!(
+                dropped_frames = outcome.dropped_frames,
+                "reassembler requested PLI"
+            );
             state.qos_tracker.on_frame_outcome(data_shards, 1, false);
             send_pli(
                 &ctx.control_tx,
@@ -395,12 +447,73 @@ mod runner {
             u16::from(outcome.fec_recovered),
             outcome.fec_recovered,
         );
+        decode_and_present(ctx, state, frame, outcome.fec_recovered);
+    }
+
+    fn ensure_decoder_codec(
+        ctx: &MediaCtx,
+        state: &mut DecodeState,
+        frame_codec: VideoCodec,
+    ) -> bool {
+        if frame_codec == state.decoder_codec {
+            return true;
+        }
+        tracing::info!(
+            previous = ?state.decoder_codec,
+            incoming = ?frame_codec,
+            "recreating remote hardware decoder for incoming codec"
+        );
+        match MfVideoDecoder::new(
+            ctx.device.clone(),
+            DecoderConfig {
+                codec: frame_codec,
+                width: ctx.width,
+                height: ctx.height,
+            },
+        ) {
+            Ok(new_dec) => {
+                state.decoder = new_dec;
+                state.decoder_codec = frame_codec;
+                state.decoded_any = false;
+                true
+            }
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    codec = ?frame_codec,
+                    "failed to reinitialize remote hardware decoder"
+                );
+                false
+            }
+        }
+    }
+
+    fn decode_and_present(
+        ctx: &MediaCtx,
+        state: &mut DecodeState,
+        frame: transport::ReassembledFrame,
+        fec_recovered: bool,
+    ) {
         let is_keyframe = frame.flags.is_keyframe();
+        if !state.reassembled_any {
+            state.reassembled_any = true;
+            tracing::info!(
+                frame_id = frame.frame_id,
+                bytes = frame.payload.len(),
+                keyframe = is_keyframe,
+                fec_recovered,
+                "reassembled first remote video frame"
+            );
+        }
+        let frame_codec = payload_type_to_codec(frame.payload_type).unwrap_or(ctx.codec);
+        if !ensure_decoder_codec(ctx, state, frame_codec) {
+            return;
+        }
         if is_keyframe && state.decoded_any {
             let _ = state.decoder.reset();
         }
         let encoded = EncodedFrame {
-            codec: payload_type_to_codec(frame.payload_type).unwrap_or(ctx.codec),
+            codec: frame_codec,
             frame_id: frame.frame_id,
             capture_ts_us: frame.capture_ts_us,
             encode_done_ts_us: frame.recv_ts_us,
@@ -410,32 +523,23 @@ mod runner {
         };
         match state.decoder.decode(&encoded) {
             Ok(Some(decoded)) => {
-                state.decoded_any = true;
-                state.last_good_frame_id = decoded.frame_id;
-                let decode_us = decoded
-                    .decode_done_ts_us
-                    .saturating_sub(frame.recv_ts_us)
-                    .min(u64::from(u32::MAX)) as u32;
-                state.qos_tracker.on_decode_time(decode_us);
-                state.qos_tracker.on_frame_rendered(decoded.frame_id);
-                let timings = FrameTimings {
-                    capture_ts_us: encoded.capture_ts_us,
-                    encode_done_ts_us: frame.recv_ts_us,
-                    send_ts_us: frame.recv_ts_us,
-                    recv_ts_us: frame.recv_ts_us,
-                    decode_done_ts_us: decoded.decode_done_ts_us,
-                    present_ts_us: 0,
-                };
-                ctx.render_slot.push(RenderFrame {
-                    frame_id: decoded.frame_id,
-                    subresource_index: decoded.subresource_index,
-                    color_space: ColorSpace::Bt709Limited,
-                    timings,
-                    texture: decoded.texture,
-                });
-                ctx.window.request_redraw();
+                submit_decoded_frame(ctx, state, &encoded, frame.recv_ts_us, decoded);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if !state.decoded_any {
+                    tracing::debug!(
+                        frame_id = encoded.frame_id,
+                        keyframe = is_keyframe,
+                        "decoder buffered initial frame without output; requesting IDR"
+                    );
+                    send_pli(
+                        &ctx.control_tx,
+                        &mut state.last_pli,
+                        PliReason::Initial,
+                        state.last_good_frame_id,
+                    );
+                }
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "remote decode error; requesting PLI");
                 let _ = state.decoder.reset();
@@ -449,11 +553,55 @@ mod runner {
         }
     }
 
+    fn submit_decoded_frame(
+        ctx: &MediaCtx,
+        state: &mut DecodeState,
+        encoded: &EncodedFrame,
+        recv_ts_us: u64,
+        decoded: codec::DecodedFrame<DecodedGpuTexture>,
+    ) {
+        if !state.decoded_any {
+            tracing::info!(
+                frame_id = decoded.frame_id,
+                codec = ?state.decoder_codec,
+                "decoded first remote video frame"
+            );
+        }
+        state.decoded_any = true;
+        state.last_good_frame_id = decoded.frame_id;
+        let decode_us = decoded
+            .decode_done_ts_us
+            .saturating_sub(recv_ts_us)
+            .min(u64::from(u32::MAX)) as u32;
+        state.qos_tracker.on_decode_time(decode_us);
+        state.qos_tracker.on_frame_rendered(decoded.frame_id);
+        let timings = FrameTimings {
+            capture_ts_us: encoded.capture_ts_us,
+            encode_done_ts_us: recv_ts_us,
+            send_ts_us: recv_ts_us,
+            recv_ts_us,
+            decode_done_ts_us: decoded.decode_done_ts_us,
+            present_ts_us: 0,
+        };
+        ctx.render_slot.push(RenderFrame {
+            frame_id: decoded.frame_id,
+            subresource_index: decoded.subresource_index,
+            color_space: ColorSpace::Bt709Limited,
+            timings,
+            texture: decoded.texture,
+        });
+        ctx.window.request_redraw();
+    }
+
     fn drain_control(ctx: &mut MediaCtx, qos_tracker: &mut QosTracker) {
         while let Ok(Some(msg)) = ctx.transport.try_recv_control() {
             match msg {
                 ControlMessage::CursorShape(shape) => ctx.window.update_cursor_shape(shape),
                 ControlMessage::DisplayConfig(cfg) => {
+                    if cfg.width > 0 && cfg.height > 0 {
+                        ctx.width = cfg.width;
+                        ctx.height = cfg.height;
+                    }
                     ctx.window.set_remote_frame_size(cfg.width, cfg.height);
                 }
                 ControlMessage::Pong(pong) => {
