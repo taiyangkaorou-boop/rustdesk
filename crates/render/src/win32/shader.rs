@@ -18,9 +18,9 @@ cbuffer RenderParams : register(b0)
     float uv_scale_y;
 };
 
-Texture2DArray<float>  tex_y  : register(t0);
-Texture2DArray<float2> tex_uv : register(t1);
-SamplerState           linear_sampler : register(s0);
+Texture2D<float>  tex_y  : register(t0);
+Texture2D<float2> tex_uv : register(t1);
+SamplerState      linear_sampler : register(s0);
 
 struct VsOut
 {
@@ -60,9 +60,8 @@ float3 yuv_to_rgb_bt709_full(float y, float2 uv)
 
 float4 ps_main(VsOut input) : SV_Target
 {
-    float3 sample_coord = float3(input.uv, 0.0);
-    float  y  = tex_y.Sample(linear_sampler, sample_coord);
-    float2 uv = tex_uv.Sample(linear_sampler, sample_coord);
+    float  y  = tex_y.Sample(linear_sampler, input.uv);
+    float2 uv = tex_uv.Sample(linear_sampler, input.uv);
 
     float3 rgb;
     if (color_space == 1)

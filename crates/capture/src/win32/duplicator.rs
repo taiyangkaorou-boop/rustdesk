@@ -380,8 +380,16 @@ impl ScreenCapturer for DxgiCapturer {
         let (has_changes, dirty_rects) =
             self.read_metadata_rects(frame_info.TotalMetadataBufferSize);
 
-        let desktop_changed = frame_info.LastPresentTime != 0 && has_changes;
-        if !desktop_changed && !force_refresh {
+        let has_real_frame = frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
+        if !has_real_frame {
+            return Ok(match cursor {
+                Some(update) => CaptureEvent::CursorOnly(update),
+                None => CaptureEvent::NoChange,
+            });
+        }
+        let desktop_changed =
+            has_changes || frame_info.TotalMetadataBufferSize == 0 || force_refresh;
+        if !desktop_changed {
             return Ok(match cursor {
                 Some(update) => CaptureEvent::CursorOnly(update),
                 None => CaptureEvent::NoChange,

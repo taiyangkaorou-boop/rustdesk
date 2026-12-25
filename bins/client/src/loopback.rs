@@ -286,7 +286,11 @@ mod runner {
                 }
                 Ok(
                     CaptureEvent::CursorOnly(_) | CaptureEvent::NoChange | CaptureEvent::Timeout,
-                ) => {}
+                ) => {
+                    if force_refresh {
+                        ctx.pli_flag.store(true, Ordering::Release);
+                    }
+                }
                 Err(CaptureError::AccessLost) => {
                     tracing::info!("DXGI access lost; recreating duplicator");
                     if capturer.recreate().is_ok() {
@@ -324,18 +328,20 @@ mod runner {
             }
         };
 
+        let mut decoded_any = false;
         while !ctx.shutdown.load(Ordering::Acquire) {
             let Some(mut encoded) = ctx.encoded_queue.pop_wait(Duration::from_millis(50)) else {
                 continue;
             };
             let send_ts = monotonic_now_us();
             let recv_ts = send_ts;
-            if encoded.is_keyframe() {
+            if encoded.is_keyframe() && decoded_any {
                 let _ = decoder.reset();
             }
             encoded.payload = encoded.payload.clone();
             match decoder.decode(&encoded) {
                 Ok(Some(decoded)) => {
+                    decoded_any = true;
                     let timings = FrameTimings {
                         capture_ts_us: encoded.capture_ts_us,
                         encode_done_ts_us: encoded.encode_done_ts_us,

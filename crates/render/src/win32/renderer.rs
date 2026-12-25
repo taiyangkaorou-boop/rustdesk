@@ -5,12 +5,12 @@ use std::mem::size_of;
 use protocol::{CursorPosition, CursorShape, monotonic_now_us};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Direct3D::{
-    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2DARRAY,
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
     D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_SAMPLER_DESC,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_ARRAY_SRV,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
     D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
     ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
     ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
@@ -576,18 +576,15 @@ fn create_params_buffer(device: &ID3D11Device) -> Result<ID3D11Buffer, RenderErr
 fn create_plane_srv(
     device: &ID3D11Device,
     texture: &ID3D11Texture2D,
-    array_slice: u32,
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
 ) -> Result<ID3D11ShaderResourceView, RenderError> {
     let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
-        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2DARRAY,
+        ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
         Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+            Texture2D: D3D11_TEX2D_SRV {
                 MostDetailedMip: 0,
                 MipLevels: 1,
-                FirstArraySlice: array_slice,
-                ArraySize: 1,
             },
         },
     };
@@ -636,8 +633,8 @@ fn create_nv12_copy_cache(
         code: -1,
         context: "CreateTexture2D(NV12_copy_cache) returned null",
     })?;
-    let srv_y = create_plane_srv(device, &texture, 0, DXGI_FORMAT_R8_UNORM)?;
-    let srv_uv = create_plane_srv(device, &texture, 0, DXGI_FORMAT_R8G8_UNORM)?;
+    let srv_y = create_plane_srv(device, &texture, DXGI_FORMAT_R8_UNORM)?;
+    let srv_uv = create_plane_srv(device, &texture, DXGI_FORMAT_R8G8_UNORM)?;
     Ok(CopyNv12Cache {
         width,
         height,

@@ -27,6 +27,7 @@ struct OutputSlot {
 /// Hardware fixed-function BGRA→NV12 converter operating strictly in GPU memory.
 pub struct D3d11ColorConverter {
     video_device: ID3D11VideoDevice,
+    context: ID3D11DeviceContext,
     video_context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
@@ -110,6 +111,7 @@ impl D3d11ColorConverter {
 
         Ok(Self {
             video_device,
+            context,
             video_context,
             enumerator,
             processor,
@@ -202,6 +204,9 @@ impl ColorConverter for D3d11ColorConverter {
             code: err.code().0,
             context: "VideoProcessorBlt",
         })?;
+        // Flush so cross-context NVENC via `IMFDXGIDeviceManager` observes the completed NV12 blt.
+        // SAFETY: `self.context` is the immediate context of the shared multithread D3D11 device.
+        unsafe { self.context.Flush() };
         Ok(slot.texture.clone())
     }
 }
