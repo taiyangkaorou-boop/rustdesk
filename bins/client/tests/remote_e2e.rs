@@ -325,3 +325,156 @@ fn remote_m4_weaknet_abr_fec_pli_and_cursor_closed_loop() {
     };
     assert!(compute_cursor_ndc_rect((1920, 1080), vp, (1920, 1080), pos, &bgra).is_some());
 }
+
+fn run_m5_mock_host(server: QuicServerEndpoint) -> Result<(), TransportError> {
+    use audio::{AudioOpusEncoder, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE_HZ, OpusEncoderConfig};
+    use protocol::MonitorInfo;
+
+    let Some(mut conn) = server.accept_timeout(Duration::from_secs(5))? else {
+        return Err(TransportError::Timeout);
+    };
+    let hs = HostHandshakeConfig {
+        auth_token: "m5-token".to_owned(),
+        supported_codecs: vec![VideoCodec::Hevc],
+        features: FeatureFlags::AUDIO_OPUS.union(FeatureFlags::MULTI_MONITOR),
+        display: sample_display(),
+    };
+    let session = conn.perform_host_handshake(&hs, Duration::from_secs(5))?;
+    assert!(session.features.contains(FeatureFlags::AUDIO_OPUS));
+    assert!(session.features.contains(FeatureFlags::MULTI_MONITOR));
+
+    conn.send_control(ControlMessage::MonitorList(vec![
+        MonitorInfo {
+            monitor_id: 0,
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+            dpi_x: 96,
+            dpi_y: 96,
+            refresh_hz: 60,
+            is_primary: true,
+            name: "DISPLAY1".to_owned(),
+        },
+        MonitorInfo {
+            monitor_id: 1,
+            left: 1920,
+            top: 0,
+            width: 2560,
+            height: 1440,
+            dpi_x: 120,
+            dpi_y: 120,
+            refresh_hz: 144,
+            is_primary: false,
+            name: "DISPLAY2".to_owned(),
+        },
+    ]))?;
+
+    let mut enc =
+        AudioOpusEncoder::new(OpusEncoderConfig::default()).map_err(|_| TransportError::Io {
+            context: "AudioOpusEncoder::new",
+        })?;
+    let tone: Vec<f32> = (0..OPUS_FRAME_SAMPLES * 2)
+        .map(|i| {
+            let t = (i / 2) as f32 / (OPUS_SAMPLE_RATE_HZ as f32);
+            (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.4
+        })
+        .collect();
+    let pkt = enc
+        .encode_frame(&tone, 10_000)
+        .map_err(|_| TransportError::Io {
+            context: "AudioOpusEncoder::encode_frame",
+        })?
+        .ok_or(TransportError::Io {
+            context: "unexpected silence",
+        })?;
+    let packetizer = MediaPacketizer::default();
+    conn.send_media(packetizer.packetize_audio(1, pkt.capture_ts_us, pkt.payload)?)?;
+
+    if let Some(ControlMessage::SelectMonitor { monitor_id: 1 }) =
+        conn.recv_control_timeout(Duration::from_secs(3))?
+    {
+        conn.send_control(ControlMessage::DisplayConfig(DisplayConfig {
+            monitor_id: 1,
+            width: 2560,
+            height: 1440,
+            dpi_x: 120,
+            dpi_y: 120,
+            refresh_hz: 144,
+        }))?;
+        conn.flush_control(Duration::from_millis(100));
+    }
+    thread::sleep(Duration::from_millis(50));
+    Ok(())
+}
+
+#[test]
+fn remote_m5_audio_opus_and_multimonitor_switch_over_quic() {
+    use audio::{
+        AudioOpusDecoder, AudioPacket, OPUS_CHANNELS, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE_HZ,
+    };
+    use transport::decode_audio_datagram;
+
+    let server = QuicServerEndpoint::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = server.local_addr().unwrap();
+    let fp = server.cert_fingerprint();
+    let host_thread = thread::spawn(move || run_m5_mock_host(server));
+
+    let mut client = QuicTransport::connect(QuicClientConfig {
+        server_addr: addr,
+        server_name: "localhost".to_owned(),
+        tls_mode: TlsVerificationMode::PinnedFingerprint(fp),
+        connect_timeout: Duration::from_secs(5),
+    })
+    .unwrap();
+    let hs = ClientHandshakeConfig {
+        auth_token: "m5-token".to_owned(),
+        preferred_codecs: vec![VideoCodec::Hevc],
+        features: FeatureFlags::AUDIO_OPUS.union(FeatureFlags::MULTI_MONITOR),
+        display_hint: sample_display(),
+    };
+    let negotiated = client
+        .perform_client_handshake(&hs, Duration::from_secs(5))
+        .unwrap();
+    assert!(negotiated.features.contains(FeatureFlags::AUDIO_OPUS));
+
+    let Some(ControlMessage::MonitorList(monitors)) =
+        client.recv_control_timeout(Duration::from_secs(3)).unwrap()
+    else {
+        panic!("expected MonitorList");
+    };
+    assert_eq!(monitors.len(), 2);
+    client
+        .send_control(ControlMessage::SelectMonitor { monitor_id: 1 })
+        .unwrap();
+
+    let Some(ControlMessage::DisplayConfig(cfg)) =
+        client.recv_control_timeout(Duration::from_secs(3)).unwrap()
+    else {
+        panic!("expected switched DisplayConfig");
+    };
+    assert_eq!(cfg.monitor_id, 1);
+    assert_eq!(cfg.width, 2560);
+
+    let dg = client
+        .recv_media_timeout(Duration::from_secs(3))
+        .unwrap()
+        .expect("audio datagram");
+    let (ts_us, payload) = decode_audio_datagram(&dg).unwrap();
+    assert_eq!(ts_us, 10_000);
+    let mut dec =
+        AudioOpusDecoder::new(OPUS_SAMPLE_RATE_HZ, OPUS_CHANNELS, OPUS_FRAME_SAMPLES).unwrap();
+    let mut pcm = vec![0.0f32; OPUS_FRAME_SAMPLES * 2];
+    let n = dec
+        .decode_packet(
+            &AudioPacket {
+                capture_ts_us: ts_us,
+                payload,
+            },
+            &mut pcm,
+        )
+        .unwrap();
+    assert_eq!(n, OPUS_FRAME_SAMPLES);
+    assert!(pcm.iter().map(|s| s * s).sum::<f32>() > 0.01);
+    host_thread.join().unwrap().unwrap();
+}

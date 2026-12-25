@@ -247,6 +247,41 @@ impl MediaPacketizer {
         };
         Ok(MediaDatagram::new(header, payload)?)
     }
+
+    /// Encodes a single Opus audio frame into a [`MediaDatagram`].
+    ///
+    /// # Errors
+    /// Returns [`TransportError::DatagramTooLarge`] if `payload` exceeds `max_payload`.
+    pub fn packetize_audio(
+        &self,
+        frame_id: u32,
+        capture_ts_us: u64,
+        payload: Bytes,
+    ) -> Result<MediaDatagram, TransportError> {
+        if payload.is_empty() {
+            return Err(TransportError::InvalidConfig {
+                reason: "audio packet payload must not be empty".to_owned(),
+            });
+        }
+        if payload.len() > self.max_payload {
+            return Err(TransportError::DatagramTooLarge {
+                size: payload.len(),
+                max: self.max_payload,
+            });
+        }
+        let header = MediaHeader {
+            version_major: CURRENT_PROTOCOL_VERSION.major,
+            flags: MediaFlags::END_OF_FRAME,
+            payload_type: MediaPayloadType::AudioOpus,
+            frame_id,
+            shard_index: 0,
+            data_shards: 1,
+            parity_shards: 0,
+            payload_len: payload.len() as u16,
+            capture_ts_us,
+        };
+        Ok(MediaDatagram::new(header, payload)?)
+    }
 }
 
 #[cfg(test)]

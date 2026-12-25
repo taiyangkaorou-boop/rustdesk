@@ -22,6 +22,24 @@ pub struct HostOptions {
     pub max_bitrate_kbps: u32,
     /// Enable adaptive Cauchy Reed-Solomon FEC parity shards.
     pub fec_enabled: bool,
+    /// Enable WASAPI loopback + Opus audio streaming.
+    pub audio_enabled: bool,
+    /// Optional STUN server address for NAT reflexive address discovery.
+    pub stun_server: Option<SocketAddr>,
+    /// Optional rendezvous signaling server address for P2P registration.
+    pub rendezvous_server: Option<SocketAddr>,
+    /// Optional peer identifier registered on the rendezvous server.
+    pub peer_id: Option<String>,
+    /// Optional UDP relay server address for Symmetric NAT fallback.
+    pub relay_server: Option<SocketAddr>,
+    /// Run as a Windows Service under SCM (Session 0).
+    pub service_mode: bool,
+    /// Internal flag indicating active-console worker spawned by Session 0.
+    pub session_worker: bool,
+    /// Install Windows Service and exit.
+    pub install_service: bool,
+    /// Uninstall Windows Service and exit.
+    pub uninstall_service: bool,
     /// Target capture/encode frame rate.
     pub target_fps: u32,
     /// DXGI monitor output index.
@@ -40,6 +58,15 @@ impl Default for HostOptions {
             min_bitrate_kbps: 500,
             max_bitrate_kbps: 20_000,
             fec_enabled: true,
+            audio_enabled: true,
+            stun_server: None,
+            rendezvous_server: None,
+            peer_id: None,
+            relay_server: None,
+            service_mode: false,
+            session_worker: false,
+            install_service: false,
+            uninstall_service: false,
             target_fps: 60,
             output_index: 0,
             once: false,
@@ -55,59 +82,76 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<HostOptions
     let mut opts = HostOptions::default();
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--bind" => {
-                let raw = iter.next().context("--bind requires an <ip:port> value")?;
-                let addr: SocketAddr = raw
-                    .parse()
-                    .with_context(|| format!("invalid --bind socket address: {raw}"))?;
-                opts.bind = Some(addr);
-            }
-            "--token" => {
-                if let Some(val) = iter.next() {
-                    opts.token = val;
-                }
-            }
-            "--codec" => {
-                if let Some(val) = iter.next() {
-                    opts.codec = match val.to_ascii_lowercase().as_str() {
-                        "h264" => VideoCodec::H264,
-                        "av1" => VideoCodec::Av1,
-                        _ => VideoCodec::Hevc,
-                    };
-                }
-            }
-            "--bitrate" => {
-                if let Some(val) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
-                    opts.bitrate_kbps = val.max(100);
-                }
-            }
-            "--min-bitrate" => {
-                if let Some(val) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
-                    opts.min_bitrate_kbps = val.max(100);
-                }
-            }
-            "--max-bitrate" => {
-                if let Some(val) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
-                    opts.max_bitrate_kbps = val.max(100);
-                }
-            }
-            "--no-fec" => opts.fec_enabled = false,
-            "--fps" => {
-                if let Some(val) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
-                    opts.target_fps = val.clamp(1, 240);
-                }
-            }
-            "--output" => {
-                if let Some(val) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
-                    opts.output_index = val;
-                }
-            }
-            "--once" => opts.once = true,
-            _ => {}
-        }
+        apply_arg(&mut opts, arg.as_str(), &mut iter)?;
     }
     Ok(opts)
+}
+
+fn apply_arg<I: Iterator<Item = String>>(
+    opts: &mut HostOptions,
+    arg: &str,
+    iter: &mut I,
+) -> Result<()> {
+    match arg {
+        "--bind" => {
+            let raw = iter.next().context("--bind requires an <ip:port> value")?;
+            opts.bind = Some(
+                raw.parse()
+                    .with_context(|| format!("invalid --bind socket address: {raw}"))?,
+            );
+        }
+        "--token" => {
+            if let Some(val) = iter.next() {
+                opts.token = val;
+            }
+        }
+        "--codec" => {
+            if let Some(val) = iter.next() {
+                opts.codec = match val.to_ascii_lowercase().as_str() {
+                    "h264" => VideoCodec::H264,
+                    "av1" => VideoCodec::Av1,
+                    _ => VideoCodec::Hevc,
+                };
+            }
+        }
+        "--bitrate" => parse_u32_flag(iter, |v| opts.bitrate_kbps = v.max(100)),
+        "--min-bitrate" => parse_u32_flag(iter, |v| opts.min_bitrate_kbps = v.max(100)),
+        "--max-bitrate" => parse_u32_flag(iter, |v| opts.max_bitrate_kbps = v.max(100)),
+        "--fps" => parse_u32_flag(iter, |v| opts.target_fps = v.clamp(1, 240)),
+        "--output" => parse_u32_flag(iter, |v| opts.output_index = v),
+        "--no-fec" => opts.fec_enabled = false,
+        "--no-audio" => opts.audio_enabled = false,
+        "--service" => opts.service_mode = true,
+        "--session-worker" => opts.session_worker = true,
+        "--install-service" => opts.install_service = true,
+        "--uninstall-service" => opts.uninstall_service = true,
+        "--once" => opts.once = true,
+        "--peer-id" => opts.peer_id = iter.next(),
+        "--stun" => opts.stun_server = parse_addr_flag(iter, "--stun")?,
+        "--rendezvous" => opts.rendezvous_server = parse_addr_flag(iter, "--rendezvous")?,
+        "--relay" => opts.relay_server = parse_addr_flag(iter, "--relay")?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_u32_flag<I: Iterator<Item = String>, F: FnOnce(u32)>(iter: &mut I, apply: F) {
+    if let Some(val) = iter.next().and_then(|s| s.parse::<u32>().ok()) {
+        apply(val);
+    }
+}
+
+fn parse_addr_flag<I: Iterator<Item = String>>(
+    iter: &mut I,
+    flag: &str,
+) -> Result<Option<SocketAddr>> {
+    let Some(raw) = iter.next() else {
+        return Ok(None);
+    };
+    let addr = raw
+        .parse()
+        .with_context(|| format!("invalid {flag}: {raw}"))?;
+    Ok(Some(addr))
 }
 
 #[cfg(test)]

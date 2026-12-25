@@ -2,6 +2,7 @@
 
 mod cli;
 mod d3d11_init;
+mod service;
 mod session;
 
 use std::sync::atomic::AtomicBool;
@@ -57,6 +58,22 @@ fn main() -> Result<()> {
     init_tracing();
 
     let options = cli::parse_args(std::env::args())?;
+    #[cfg(target_os = "windows")]
+    if options.install_service {
+        return service::win32_scm::install_service(&[]);
+    }
+    #[cfg(target_os = "windows")]
+    if options.uninstall_service {
+        return service::win32_scm::uninstall_service();
+    }
+    #[cfg(target_os = "windows")]
+    if options.service_mode {
+        return service::win32_scm::run_service_dispatcher(options);
+    }
+    #[cfg(target_os = "windows")]
+    if options.session_worker {
+        let _ = service::desktop::attach_thread_to_active_input_desktop();
+    }
     #[cfg(target_os = "windows")]
     if let Some(bind_addr) = options.bind {
         let stop = install_ctrl_c_handler();

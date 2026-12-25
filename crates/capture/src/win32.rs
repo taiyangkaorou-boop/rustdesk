@@ -4,4 +4,4 @@ mod com;
 mod duplicator;
 
 pub use com::{ComMtaGuard, MmcssGuard};
-pub use duplicator::{DxgiCapturer, DxgiCapturerConfig};
+pub use duplicator::{DxgiCapturer, DxgiCapturerConfig, enumerate_outputs};

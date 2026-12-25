@@ -55,6 +55,19 @@ pub fn decode_cursor_datagram(datagram: &MediaDatagram) -> Result<CursorPosition
     Ok(CursorPosition::decode(datagram.payload())?)
 }
 
+/// Extracts `(capture_ts_us, opus_payload)` from an audio [`MediaDatagram`].
+///
+/// # Errors
+/// Returns [`TransportError::UnexpectedMessage`] when `payload_type` is not `AudioOpus`.
+pub fn decode_audio_datagram(datagram: &MediaDatagram) -> Result<(u64, Bytes), TransportError> {
+    if datagram.header().payload_type != MediaPayloadType::AudioOpus {
+        return Err(TransportError::UnexpectedMessage {
+            expected: "MediaPayloadType::AudioOpus",
+        });
+    }
+    Ok((datagram.capture_ts_us(), datagram.payload().clone()))
+}
+
 struct InFlightFrame {
     frame_id: u32,
     payload_type: MediaPayloadType,
@@ -189,7 +202,10 @@ impl FrameReassembler {
     /// Processes an incoming media datagram and emits a frame once recoverable.
     pub fn push_datagram(&mut self, datagram: MediaDatagram, recv_ts_us: u64) -> ReassembleOutcome {
         let header = *datagram.header();
-        if header.payload_type == MediaPayloadType::CursorPosition {
+        if matches!(
+            header.payload_type,
+            MediaPayloadType::CursorPosition | MediaPayloadType::AudioOpus
+        ) {
             return ReassembleOutcome::default();
         }
         if let Some(last_id) = self.last_completed_frame_id

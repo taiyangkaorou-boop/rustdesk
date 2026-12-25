@@ -12,7 +12,22 @@ pub use cursor_math::{map_dxgi_pointer_type, normalize_cursor_coord};
 pub use error::CaptureError;
 use protocol::{CursorPosition, CursorShape};
 #[cfg(target_os = "windows")]
-pub use win32::{ComMtaGuard, DxgiCapturer, DxgiCapturerConfig, MmcssGuard};
+pub use win32::{ComMtaGuard, DxgiCapturer, DxgiCapturerConfig, MmcssGuard, enumerate_outputs};
+
+/// Enumerated physical monitor metadata exposed for multi-monitor selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorOutput {
+    /// Resolution, DPI, and output index metadata.
+    pub info: OutputInfo,
+    /// Virtual-desktop left pixel offset (may be negative).
+    pub left: i32,
+    /// Virtual-desktop top pixel offset (may be negative).
+    pub top: i32,
+    /// `true` when this output sits at the primary desktop origin `(0, 0)`.
+    pub is_primary: bool,
+    /// Device name reported by DXGI (e.g. `\\.\DISPLAY1`).
+    pub name: String,
+}
 
 /// Dirty screen region reported by the desktop duplicator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

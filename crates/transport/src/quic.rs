@@ -160,8 +160,6 @@ impl QuicTransport {
     /// Returns [`TransportError`] if TLS configuration, socket binding, connection, or timeout
     /// fails.
     pub fn connect(config: QuicClientConfig) -> Result<Self, TransportError> {
-        let runtime = build_io_runtime()?;
-        let client_cfg = build_client_config(config.tls_mode)?;
         let bind_addr: SocketAddr = if config.server_addr.is_ipv4() {
             "0.0.0.0:0"
                 .parse()
@@ -175,11 +173,32 @@ impl QuicTransport {
                     reason: "invalid IPv6 bind address".to_owned(),
                 })?
         };
+        let socket = std::net::UdpSocket::bind(bind_addr).map_err(|_| TransportError::Io {
+            context: "quinn client UdpSocket::bind",
+        })?;
+        Self::connect_with_udp_socket(socket, config)
+    }
+
+    /// Connects to a remote peer reusing an already-bound (e.g. STUN/hole-punched) [`std::net::UdpSocket`].
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] if TLS configuration, endpoint creation, or handshake fails.
+    pub fn connect_with_udp_socket(
+        socket: std::net::UdpSocket,
+        config: QuicClientConfig,
+    ) -> Result<Self, TransportError> {
+        let runtime = build_io_runtime()?;
+        let client_cfg = build_client_config(config.tls_mode)?;
         let (endpoint, conn, send, recv) = runtime.block_on(async {
-            let mut endpoint =
-                quinn::Endpoint::client(bind_addr).map_err(|_| TransportError::Io {
-                    context: "quinn client bind",
-                })?;
+            let mut endpoint = quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                None,
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(|_| TransportError::Io {
+                context: "quinn client endpoint from socket",
+            })?;
             endpoint.set_default_client_config(client_cfg);
             let connecting = endpoint
                 .connect(config.server_addr, &config.server_name)
@@ -414,12 +433,29 @@ impl QuicServerEndpoint {
     /// # Errors
     /// Returns [`TransportError`] if certificate generation or socket binding fails.
     pub fn bind(addr: SocketAddr) -> Result<Self, TransportError> {
+        let socket = std::net::UdpSocket::bind(addr).map_err(|_| TransportError::Io {
+            context: "quinn server UdpSocket::bind",
+        })?;
+        Self::from_udp_socket(socket)
+    }
+
+    /// Creates a QUIC server endpoint reusing an existing (e.g. hole-punched) [`std::net::UdpSocket`].
+    ///
+    /// # Errors
+    /// Returns [`TransportError`] if certificate generation or endpoint creation fails.
+    pub fn from_udp_socket(socket: std::net::UdpSocket) -> Result<Self, TransportError> {
         let runtime = build_io_runtime()?;
         let cert = SelfSignedCert::generate(&["localhost", "rustdesk-host"])?;
         let server_cfg = build_server_config(&cert)?;
         let endpoint = runtime.block_on(async {
-            quinn::Endpoint::server(server_cfg, addr).map_err(|_| TransportError::Io {
-                context: "quinn server bind",
+            quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(server_cfg),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .map_err(|_| TransportError::Io {
+                context: "quinn server endpoint from socket",
             })
         })?;
         Ok(Self {

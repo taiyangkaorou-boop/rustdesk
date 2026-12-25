@@ -1,9 +1,36 @@
-//! Audio loopback capture and playback abstractions (reserved for milestone M5).
+//! WASAPI loopback audio capture, pure-Rust Opus coding, and low-latency playback.
+//!
+//! # Examples
+//! ```
+//! use audio::{
+//!     AudioOpusDecoder, AudioOpusEncoder, OPUS_CHANNELS, OPUS_FRAME_SAMPLES,
+//!     OPUS_SAMPLE_RATE_HZ, OpusEncoderConfig,
+//! };
+//!
+//! let mut enc = AudioOpusEncoder::new(OpusEncoderConfig::default())?;
+//! let mut dec = AudioOpusDecoder::new(OPUS_SAMPLE_RATE_HZ, OPUS_CHANNELS, OPUS_FRAME_SAMPLES)?;
+//! let tone: Vec<f32> = (0..OPUS_FRAME_SAMPLES * 2)
+//!     .map(|i| ((i as f32) * 0.05).sin() * 0.3)
+//!     .collect();
+//! let pkt = enc.encode_frame(&tone, 42)?.expect("non-silent frame");
+//! let mut out = vec![0.0f32; OPUS_FRAME_SAMPLES * 2];
+//! assert_eq!(dec.decode_packet(&pkt, &mut out)?, OPUS_FRAME_SAMPLES);
+//! # Ok::<(), audio::AudioError>(())
+//! ```
 
 mod error;
+mod opus_codec;
+#[cfg(target_os = "windows")]
+mod win32;
 
 use bytes::Bytes;
 pub use error::AudioError;
+pub use opus_codec::{
+    AudioOpusDecoder, AudioOpusEncoder, OPUS_CHANNELS, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE_HZ,
+    OpusEncoderConfig, PcmFrameAccumulator, is_pcm_silence,
+};
+#[cfg(target_os = "windows")]
+pub use win32::{WasapiAudioPlayer, WasapiLoopbackCapturer};
 
 /// PCM audio stream format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

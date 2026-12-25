@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+audio = { workspace = true }
 capture = { workspace = true }
 codec = { workspace = true }
 input = { workspace = true }

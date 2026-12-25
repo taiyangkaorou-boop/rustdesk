@@ -64,6 +64,11 @@ impl<'a> ByteReader<'a> {
         Ok(u32::from_be_bytes(self.read_array::<4>()?))
     }
 
+    /// Reads a big-endian `i32`.
+    pub(crate) fn read_i32(&mut self) -> Result<i32, ProtocolError> {
+        Ok(i32::from_be_bytes(self.read_array::<4>()?))
+    }
+
     /// Reads a big-endian `u64`.
     pub(crate) fn read_u64(&mut self) -> Result<u64, ProtocolError> {
         Ok(u64::from_be_bytes(self.read_array::<8>()?))

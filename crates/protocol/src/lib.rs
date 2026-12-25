@@ -38,6 +38,7 @@
 mod codec_id;
 mod control;
 mod cursor;
+mod display;
 mod error;
 mod input;
 mod media;
@@ -58,6 +59,7 @@ pub use cursor::{
     CURSOR_POSITION_WIRE_LEN, CursorPixelFormat, CursorPosition, CursorShape,
     CursorShapeDescriptor, MAX_CURSOR_BITMAP_BYTES, compute_cursor_shape_hash,
 };
+pub use display::{MAX_MONITOR_NAME_BYTES, MAX_MONITORS, MonitorInfo};
 pub use error::ProtocolError;
 pub use input::{InputEvent, MouseButton};
 pub use media::{

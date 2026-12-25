@@ -21,6 +21,16 @@ pub struct ClientOptions {
     pub cert_fingerprint: Option<String>,
     /// Explicitly skip TLS certificate verification (LAN dev testing only).
     pub insecure: bool,
+    /// Enable Opus audio playback.
+    pub audio_enabled: bool,
+    /// Optional STUN server address.
+    pub stun_server: Option<SocketAddr>,
+    /// Optional rendezvous server address for P2P lookup.
+    pub rendezvous_server: Option<SocketAddr>,
+    /// Optional remote peer identifier for rendezvous lookup.
+    pub peer_id: Option<String>,
+    /// Optional UDP relay override for Symmetric NAT fallback.
+    pub relay_server: Option<SocketAddr>,
     /// Preferred video codec.
     pub codec: VideoCodec,
     /// Target bitrate for loopback mode.
@@ -41,6 +51,11 @@ impl Default for ClientOptions {
             token: "rustdesk-dev".to_owned(),
             cert_fingerprint: None,
             insecure: false,
+            audio_enabled: true,
+            stun_server: None,
+            rendezvous_server: None,
+            peer_id: None,
+            relay_server: None,
             codec: VideoCodec::Hevc,
             bitrate_kbps: 8_000,
             target_fps: 60,
@@ -77,6 +92,34 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<ClientOptio
             "--loopback" => opts.loopback = true,
             "--vsync" => opts.present_mode = PresentMode::Vsync,
             "--insecure" => opts.insecure = true,
+            "--no-audio" => opts.audio_enabled = false,
+            "--peer-id" => {
+                opts.peer_id = iter.next();
+            }
+            "--stun" => {
+                if let Some(raw) = iter.next() {
+                    opts.stun_server = Some(
+                        raw.parse()
+                            .with_context(|| format!("invalid --stun: {raw}"))?,
+                    );
+                }
+            }
+            "--rendezvous" => {
+                if let Some(raw) = iter.next() {
+                    opts.rendezvous_server = Some(
+                        raw.parse()
+                            .with_context(|| format!("invalid --rendezvous: {raw}"))?,
+                    );
+                }
+            }
+            "--relay" => {
+                if let Some(raw) = iter.next() {
+                    opts.relay_server = Some(
+                        raw.parse()
+                            .with_context(|| format!("invalid --relay: {raw}"))?,
+                    );
+                }
+            }
             "--connect" => {
                 let raw = iter
                     .next()

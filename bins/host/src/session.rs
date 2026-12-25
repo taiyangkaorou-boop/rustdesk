@@ -1,4 +1,4 @@
-//! Host QUIC session loop orchestrating DXGI capture, MF encoding, ABR, FEC, and input RX.
+//! Host QUIC session loop orchestrating DXGI capture, MF encoding, audio, ABR, FEC, and input.
 
 #[cfg(target_os = "windows")]
 mod runner {
@@ -9,9 +9,10 @@ mod runner {
     use std::time::Duration;
 
     use anyhow::{Context, Result};
+    use audio::{AudioCapturer, OpusEncoderConfig, WasapiLoopbackCapturer};
     use capture::{
         CaptureError, CaptureEvent, ComMtaGuard, CursorUpdate, DxgiCapturer, DxgiCapturerConfig,
-        MmcssGuard, OutputInfo, ScreenCapturer,
+        MmcssGuard, OutputInfo, ScreenCapturer, enumerate_outputs,
     };
     use codec::{
         AbrConfig, AbrController, ColorConverter, D3d11ColorConverter, EncodeInput, EncoderConfig,
@@ -19,7 +20,8 @@ mod runner {
     };
     use input::{InputInjector, ViewportRect, Win32InputInjector};
     use protocol::{
-        ControlMessage, DisplayConfig, FeatureFlags, PongMessage, VideoCodec, monotonic_now_us,
+        ControlMessage, DisplayConfig, FeatureFlags, MonitorInfo, PongMessage, VideoCodec,
+        monotonic_now_us,
     };
     use transport::{
         FecPolicy, HostHandshakeConfig, MediaPacketizer, QuicControlSender, QuicMediaSender,
@@ -29,6 +31,7 @@ mod runner {
 
     use crate::cli::HostOptions;
     use crate::d3d11_init::create_shared_d3d11_device;
+    use crate::service::desktop::attach_thread_to_active_input_desktop;
 
     type CaptureInitMeta = Result<(OutputInfo, (i32, i32))>;
 
@@ -37,6 +40,7 @@ mod runner {
         smoothed_loss_ppm: AtomicU32,
         fec_enabled: bool,
         recovery: Mutex<RecoveryController>,
+        pending_monitor_switch: Mutex<Option<u32>>,
     }
 
     impl AdaptiveState {
@@ -48,6 +52,7 @@ mod runner {
                 smoothed_loss_ppm: AtomicU32::new(0),
                 fec_enabled,
                 recovery: Mutex::new(recovery),
+                pending_monitor_switch: Mutex::new(None),
             }
         }
     }
@@ -88,6 +93,22 @@ mod runner {
             cert_fingerprint = %fingerprint,
             "host QUIC server listening"
         );
+        if let Some(stun) = options.stun_server
+            && let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && let Ok(ext) = transport::discover_reflexive_addr(&sock, stun, Duration::from_secs(2))
+        {
+            tracing::info!(reflexive_addr = %ext, "STUN discovered reflexive address");
+        }
+        if let (Some(rdv), Some(peer_id)) = (options.rendezvous_server, options.peer_id.as_deref())
+        {
+            let _ = transport::rendezvous_register_host(
+                rdv,
+                peer_id,
+                &[local_addr],
+                server.cert_fingerprint(),
+                Duration::from_secs(2),
+            );
+        }
 
         let supported = resolve_supported_codecs(options.codec);
         while !stop.load(Ordering::Acquire) {
@@ -151,6 +172,41 @@ mod runner {
         .context("initialize AbrController")
     }
 
+    fn build_host_features(options: &HostOptions) -> FeatureFlags {
+        let mut features = FeatureFlags::INTRA_REFRESH
+            .union(FeatureFlags::CURSOR_SHAPE)
+            .union(FeatureFlags::MULTI_MONITOR);
+        if options.fec_enabled {
+            features = features.union(FeatureFlags::FEC);
+        }
+        if options.audio_enabled {
+            features = features.union(FeatureFlags::AUDIO_OPUS);
+        }
+        features
+    }
+
+    fn send_monitor_list(device: &ID3D11Device, control_tx: &QuicControlSender) {
+        let Ok(outputs) = enumerate_outputs(device) else {
+            return;
+        };
+        let list: Vec<MonitorInfo> = outputs
+            .into_iter()
+            .map(|o| MonitorInfo {
+                monitor_id: o.info.monitor_id,
+                left: o.left,
+                top: o.top,
+                width: o.info.width,
+                height: o.info.height,
+                dpi_x: o.info.dpi_x,
+                dpi_y: o.info.dpi_y,
+                refresh_hz: o.info.refresh_hz,
+                is_primary: o.is_primary,
+                name: o.name,
+            })
+            .collect();
+        let _ = control_tx.try_send_control(ControlMessage::MonitorList(list));
+    }
+
     fn handle_session(
         mut conn: QuicTransport,
         options: &HostOptions,
@@ -168,7 +224,7 @@ mod runner {
         let (monitor_tx, monitor_rx) = mpsc::channel::<ViewportRect>();
         let control_tx = conn.control_sender();
         let cap_ctx = CaptureCtx {
-            device,
+            device: device.clone(),
             options: options.clone(),
             media_tx: conn.media_sender(),
             control_tx: control_tx.clone(),
@@ -186,15 +242,10 @@ mod runner {
         let (output_info, (origin_x, origin_y)) = meta_rx
             .recv()
             .context("capture thread exited before reporting display info")??;
-
-        let mut features = FeatureFlags::INTRA_REFRESH.union(FeatureFlags::CURSOR_SHAPE);
-        if options.fec_enabled {
-            features = features.union(FeatureFlags::FEC);
-        }
         let hs_cfg = HostHandshakeConfig {
             auth_token: options.token.clone(),
             supported_codecs: supported.to_vec(),
-            features,
+            features: build_host_features(options),
             display: output_to_display(output_info),
         };
         let negotiated = match conn.perform_host_handshake(&hs_cfg, Duration::from_secs(5)) {
@@ -207,14 +258,11 @@ mod runner {
             }
         };
         let mut abr = init_abr_controller(options, &adaptive)?;
-        tracing::info!(
-            codec = ?negotiated.codec,
-            fec = negotiated.features.contains(FeatureFlags::FEC),
-            width = output_info.width,
-            height = output_info.height,
-            "client session authenticated"
-        );
+        send_monitor_list(&device, &control_tx);
         let _ = codec_tx.send(negotiated.codec);
+
+        let audio_thread = spawn_audio_if_enabled(&conn, negotiated.features, &session_stop);
+
         let mut injector = Win32InputInjector::new(ViewportRect {
             left: origin_x,
             top: origin_y,
@@ -232,14 +280,67 @@ mod runner {
             session_stop: &session_stop,
             global_stop: &global_stop,
         });
+
         let _ = injector.release_all();
         session_stop.store(true, Ordering::Release);
         conn.close();
         let _ = cap_thread.join();
+        if let Some(handle) = audio_thread {
+            let _ = handle.join();
+        }
         Ok(())
     }
 
+    fn spawn_audio_if_enabled(
+        conn: &QuicTransport,
+        features: FeatureFlags,
+        session_stop: &Arc<AtomicBool>,
+    ) -> Option<thread::JoinHandle<()>> {
+        if !features.contains(FeatureFlags::AUDIO_OPUS) {
+            return None;
+        }
+        let media_tx = conn.media_sender();
+        let shut_ref = Arc::clone(session_stop);
+        thread::Builder::new()
+            .name("rdx-host-audio".to_owned())
+            .spawn(move || run_audio_capture(media_tx, shut_ref))
+            .ok()
+    }
+
+    fn apply_pending_monitor_switch(
+        ctx: &CaptureCtx,
+        capturer: &mut DxgiCapturer,
+        converter: &mut D3d11ColorConverter,
+        encoder: &mut MfVideoEncoder,
+        active_codec: VideoCodec,
+    ) {
+        let Some(target_idx) = ctx
+            .adaptive
+            .pending_monitor_switch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        if capturer.switch_output(target_idx).is_err() {
+            return;
+        }
+        let info = capturer.output_info();
+        if let Ok((new_conv, new_enc, _)) = init_encoder_parts(ctx, info, active_codec) {
+            *converter = new_conv;
+            *encoder = new_enc;
+        }
+        notify_geometry(ctx, capturer);
+        ctx.adaptive
+            .recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .force_immediate_idr();
+    }
+
     fn run_control_loop(ctx: ControlLoopCtx<'_>) {
+        let _ = attach_thread_to_active_input_desktop();
         while !ctx.session_stop.load(Ordering::Acquire) && !ctx.global_stop.load(Ordering::Acquire)
         {
             while let Ok(rect) = ctx.monitor_rx.try_recv() {
@@ -247,8 +348,8 @@ mod runner {
             }
             match ctx.conn.recv_control_timeout(Duration::from_millis(50)) {
                 Ok(Some(ControlMessage::Input(ev))) => {
-                    if let Err(err) = ctx.injector.inject(ev) {
-                        tracing::trace!(error = %err, "input injection failed");
+                    if ctx.injector.inject(ev).is_err() {
+                        let _ = attach_thread_to_active_input_desktop();
                     }
                 }
                 Ok(Some(ControlMessage::KeyFrameRequest(req))) => {
@@ -270,6 +371,14 @@ mod runner {
                             .store(decision.target_bitrate_kbps, Ordering::Release);
                     }
                 }
+                Ok(Some(ControlMessage::SelectMonitor { monitor_id })) => {
+                    let mut slot = ctx
+                        .adaptive
+                        .pending_monitor_switch
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    *slot = Some(monitor_id);
+                }
                 Ok(Some(ControlMessage::Ping(ping))) => {
                     let _ = ctx
                         .control_tx
@@ -285,7 +394,43 @@ mod runner {
         }
     }
 
+    fn run_audio_capture(media_tx: QuicMediaSender, shutdown: Arc<AtomicBool>) {
+        let Ok(_com) = ComMtaGuard::new() else {
+            return;
+        };
+        let _mmcss = MmcssGuard::register();
+        let Ok(mut capturer) = WasapiLoopbackCapturer::new(OpusEncoderConfig::default()) else {
+            tracing::info!("WASAPI loopback unavailable; continuing without host audio");
+            return;
+        };
+        let packetizer = MediaPacketizer::new(media_tx.max_datagram_payload());
+        let mut seq = 0u32;
+        while !shutdown.load(Ordering::Acquire) {
+            match capturer.try_capture() {
+                Ok(Some(packet)) => {
+                    seq = seq.wrapping_add(1);
+                    if let Ok(dg) =
+                        packetizer.packetize_audio(seq, packet.capture_ts_us, packet.payload)
+                        && media_tx.send_media(dg).is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Err(audio::AudioError::DeviceLost) => {
+                    if let Ok(new_cap) = WasapiLoopbackCapturer::new(OpusEncoderConfig::default()) {
+                        capturer = new_cap;
+                    } else {
+                        break;
+                    }
+                }
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
     fn bootstrap_capture(ctx: &CaptureCtx) -> Option<(DxgiCapturer, VideoCodec)> {
+        let _ = attach_thread_to_active_input_desktop();
         let capturer = match DxgiCapturer::new(
             ctx.device.clone(),
             DxgiCapturerConfig {
@@ -318,31 +463,19 @@ mod runner {
             return;
         };
         let _mmcss = MmcssGuard::register();
-        let Some((capturer, requested_codec)) = bootstrap_capture(&ctx) else {
+        let Some((mut capturer, requested_codec)) = bootstrap_capture(&ctx) else {
             return;
         };
-
-        let (mut capturer, mut converter, mut encoder, active_codec) =
-            match init_encoder_pipeline(&ctx, capturer, requested_codec) {
-                Ok(parts) => parts,
-                Err(err) => {
-                    tracing::error!(error = %err, "host encoder pipeline init failed");
-                    ctx.shutdown.store(true, Ordering::Release);
-                    return;
-                }
-            };
+        let Ok((mut converter, mut encoder, active_codec)) =
+            init_encoder_parts(&ctx, capturer.output_info(), requested_codec)
+        else {
+            ctx.shutdown.store(true, Ordering::Release);
+            return;
+        };
         let packetizer = MediaPacketizer::new(ctx.media_tx.max_datagram_payload());
         let fec_policy = FecPolicy {
             enabled: ctx.adaptive.fec_enabled,
             ..FecPolicy::default()
-        };
-        let mut send_ctx = EncodeSendCtx {
-            ctx: &ctx,
-            converter: &mut converter,
-            encoder: &mut encoder,
-            packetizer: &packetizer,
-            fec_policy: &fec_policy,
-            codec: active_codec,
         };
         let mut cursor_packetizer = MediaPacketizer::new(ctx.media_tx.max_datagram_payload());
         let mut active_bitrate = ctx.adaptive.target_bitrate_kbps.load(Ordering::Acquire);
@@ -351,7 +484,14 @@ mod runner {
         let timeout_ms = (1_000 / ctx.options.target_fps.max(1)).max(8);
 
         while !ctx.shutdown.load(Ordering::Acquire) {
-            sync_bitrate(&ctx.adaptive, send_ctx.encoder, &mut active_bitrate);
+            apply_pending_monitor_switch(
+                &ctx,
+                &mut capturer,
+                &mut converter,
+                &mut encoder,
+                active_codec,
+            );
+            sync_bitrate(&ctx.adaptive, &mut encoder, &mut active_bitrate);
             let force_refresh = ctx
                 .adaptive
                 .recovery
@@ -363,6 +503,14 @@ mod runner {
                     if let Some(update) = cursor {
                         send_cursor(&ctx, &mut cursor_packetizer, &mut cursor_seq, update);
                     }
+                    let mut send_ctx = EncodeSendCtx {
+                        ctx: &ctx,
+                        converter: &mut converter,
+                        encoder: &mut encoder,
+                        packetizer: &packetizer,
+                        fec_policy: &fec_policy,
+                        codec: active_codec,
+                    };
                     if !encode_and_send_frame(&mut send_ctx, &frame, force_refresh, &mut shards) {
                         return;
                     }
@@ -372,14 +520,7 @@ mod runner {
                 }
                 Ok(CaptureEvent::NoChange | CaptureEvent::Timeout) => {}
                 Err(CaptureError::AccessLost) => {
-                    if capturer.recreate().is_ok() {
-                        notify_geometry(&ctx, &capturer);
-                        ctx.adaptive
-                            .recovery
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .force_immediate_idr();
-                    }
+                    handle_access_lost(&ctx, &mut capturer);
                 }
                 Err(err) => {
                     tracing::error!(error = %err, "fatal host capture error");
@@ -387,6 +528,18 @@ mod runner {
                     break;
                 }
             }
+        }
+    }
+
+    fn handle_access_lost(ctx: &CaptureCtx, capturer: &mut DxgiCapturer) {
+        let _ = attach_thread_to_active_input_desktop();
+        if capturer.recreate().is_ok() {
+            notify_geometry(ctx, capturer);
+            ctx.adaptive
+                .recovery
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .force_immediate_idr();
         }
     }
 
@@ -398,10 +551,6 @@ mod runner {
         let desired = adaptive.target_bitrate_kbps.load(Ordering::Acquire);
         if desired != *active_bitrate && encoder.update_bitrate(desired).is_ok() {
             *active_bitrate = desired;
-            tracing::debug!(
-                bitrate_kbps = *active_bitrate,
-                "ABR updated encoder bitrate"
-            );
         }
     }
 
@@ -447,28 +596,22 @@ mod runner {
         send_encoded_shards(s, meta, encoded.payload, parity_shards, shards)
     }
 
-    fn init_encoder_pipeline(
+    fn init_encoder_parts(
         ctx: &CaptureCtx,
-        capturer: DxgiCapturer,
+        info: OutputInfo,
         codec: VideoCodec,
-    ) -> Result<(
-        DxgiCapturer,
-        D3d11ColorConverter,
-        MfVideoEncoder,
-        VideoCodec,
-    )> {
-        let info = capturer.output_info();
+    ) -> Result<(D3d11ColorConverter, MfVideoEncoder, VideoCodec)> {
         let converter = D3d11ColorConverter::new(ctx.device.clone(), info.width, info.height, 3)?;
         let enc_cfg = EncoderConfig {
             codec,
             width: converter.output_width(),
             height: converter.output_height(),
             target_fps: ctx.options.target_fps,
-            bitrate_kbps: ctx.options.bitrate_kbps,
+            bitrate_kbps: ctx.adaptive.target_bitrate_kbps.load(Ordering::Acquire),
             intra_refresh: true,
         };
         let (encoder, selected) = MfVideoEncoder::new_with_fallback(ctx.device.clone(), enc_cfg)?;
-        Ok((capturer, converter, encoder, selected))
+        Ok((converter, encoder, selected))
     }
 
     fn send_encoded_shards(

@@ -23,7 +23,8 @@ use windows_core::{HRESULT, Interface};
 
 use crate::cursor_math::{map_dxgi_pointer_type, normalize_cursor_coord};
 use crate::{
-    CaptureError, CaptureEvent, CapturedFrame, CursorUpdate, DirtyRect, OutputInfo, ScreenCapturer,
+    CaptureError, CaptureEvent, CapturedFrame, CursorUpdate, DirtyRect, MonitorOutput, OutputInfo,
+    ScreenCapturer,
 };
 
 /// Configuration for [`DxgiCapturer`].
@@ -125,6 +126,34 @@ impl DxgiCapturer {
     #[must_use]
     pub const fn desktop_origin(&self) -> (i32, i32) {
         self.desktop_origin
+    }
+
+    /// Switches capture to a different DXGI monitor output index, resizing the texture pool if
+    /// needed.
+    ///
+    /// # Errors
+    /// Returns [`CaptureError`] if the requested output cannot be duplicated.
+    pub fn switch_output(&mut self, output_index: u32) -> Result<OutputInfo, CaptureError> {
+        let (duplication, info, origin) = create_duplication(&self.device, output_index)?;
+        if info.width != self.output_info.width || info.height != self.output_info.height {
+            self.pool =
+                create_texture_pool(&self.device, info.width, info.height, self.config.pool_size)?;
+            self.next_pool_idx = 0;
+        }
+        self.config.output_index = output_index;
+        self.duplication = duplication;
+        self.output_info = info;
+        self.desktop_origin = origin;
+        self.last_cursor_hash = None;
+        tracing::info!(
+            output_index,
+            width = info.width,
+            height = info.height,
+            origin_x = origin.0,
+            origin_y = origin.1,
+            "switched DXGI capture output"
+        );
+        Ok(info)
     }
 
     fn acquire_frame(
@@ -382,6 +411,65 @@ fn get_immediate_context(device: &ID3D11Device) -> Result<ID3D11DeviceContext, C
         code: err.code().0,
         context: "ID3D11Device::GetImmediateContext",
     })
+}
+
+/// Enumerates all active DXGI display outputs attached to `device`'s adapter.
+///
+/// # Errors
+/// Returns [`CaptureError`] if adapter enumeration fails.
+pub fn enumerate_outputs(device: &ID3D11Device) -> Result<Vec<MonitorOutput>, CaptureError> {
+    let dxgi_device: IDXGIDevice = device.cast().map_err(|err| CaptureError::Platform {
+        code: err.code().0,
+        context: "cast IDXGIDevice",
+    })?;
+    // SAFETY: `dxgi_device` is valid and returns its owning adapter.
+    let adapter: IDXGIAdapter1 = unsafe { dxgi_device.GetAdapter() }
+        .map_err(|err| CaptureError::Platform {
+            code: err.code().0,
+            context: "IDXGIDevice::GetAdapter",
+        })?
+        .cast()
+        .map_err(|err| CaptureError::Platform {
+            code: err.code().0,
+            context: "cast IDXGIAdapter1",
+        })?;
+    let mut outputs = Vec::new();
+    for index in 0..16u32 {
+        // SAFETY: Enumerates sequential output indices until `DXGI_ERROR_NOT_FOUND`.
+        let Ok(output) = (unsafe { adapter.EnumOutputs(index) }) else {
+            break;
+        };
+        // SAFETY: Queries monitor bounds, handle, and device name.
+        let Ok(desc) = (unsafe { output.GetDesc() }) else {
+            continue;
+        };
+        let left = desc.DesktopCoordinates.left;
+        let top = desc.DesktopCoordinates.top;
+        let width = u32::try_from((desc.DesktopCoordinates.right - left).max(1)).unwrap_or(1);
+        let height = u32::try_from((desc.DesktopCoordinates.bottom - top).max(1)).unwrap_or(1);
+        let (dpi_x, dpi_y) = query_monitor_dpi(desc.Monitor);
+        let end = desc
+            .DeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.DeviceName.len());
+        let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+        outputs.push(MonitorOutput {
+            info: OutputInfo {
+                monitor_id: index,
+                width,
+                height,
+                dpi_x,
+                dpi_y,
+                refresh_hz: 60,
+            },
+            left,
+            top,
+            is_primary: left == 0 && top == 0,
+            name,
+        });
+    }
+    Ok(outputs)
 }
 
 fn create_duplication(

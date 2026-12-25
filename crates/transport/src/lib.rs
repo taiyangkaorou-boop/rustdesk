@@ -32,11 +32,15 @@
 mod error;
 mod fec;
 mod handshake;
+mod nat;
 mod packetizer;
 mod qos;
 mod quic;
 mod quic_queue;
 mod reassembler;
+mod relay;
+mod rendezvous;
+mod stun;
 mod tls;
 
 pub use error::TransportError;
@@ -48,6 +52,7 @@ pub use handshake::{
     ClientHandshakeConfig, HostHandshakeConfig, NegotiatedSession, build_hello, evaluate_hello,
     validate_hello_ack,
 };
+pub use nat::{PunchConfig, punch_udp_hole};
 pub use packetizer::{
     MediaPacketizer, VideoPacketMetadata, codec_to_payload_type, payload_type_to_codec,
 };
@@ -58,7 +63,15 @@ pub use quic::{
 };
 pub use reassembler::{
     DEFAULT_MAX_IN_FLIGHT_FRAMES, FrameReassembler, MAX_IN_FLIGHT_FRAMES, ReassembleOutcome,
-    ReassembledFrame, decode_cursor_datagram, is_newer_frame_id,
+    ReassembledFrame, decode_audio_datagram, decode_cursor_datagram, is_newer_frame_id,
+};
+pub use relay::{UdpRelayServer, register_relay_peer};
+pub use rendezvous::{
+    PeerMatch, RendezvousServer, rendezvous_lookup_peer, rendezvous_register_host,
+};
+pub use stun::{
+    NatType, classify_nat, decode_binding_response, discover_reflexive_addr,
+    encode_binding_request, encode_binding_response,
 };
 pub use tls::{
     ALPN_PROTOCOL, SelfSignedCert, TlsVerificationMode, format_fingerprint_hex,

@@ -105,6 +105,8 @@ impl FeatureFlags {
     pub const CURSOR_SHAPE: Self = Self(1 << 2);
     /// Supports Opus audio streaming (reserved for milestone M5).
     pub const AUDIO_OPUS: Self = Self(1 << 3);
+    /// Supports dynamic multi-monitor enumeration and switching.
+    pub const MULTI_MONITOR: Self = Self(1 << 4);
 
     /// Returns an empty feature flag set.
     #[must_use]

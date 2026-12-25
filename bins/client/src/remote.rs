@@ -10,6 +10,7 @@ mod runner {
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
+    use audio::{AudioPacket, AudioPlayer, WasapiAudioPlayer};
     use capture::{ComMtaGuard, MmcssGuard};
     use codec::{DecodedGpuTexture, DecoderConfig, EncodedFrame, MfVideoDecoder, VideoDecoder};
     use protocol::{
@@ -22,8 +23,8 @@ mod runner {
     };
     use transport::{
         ClientHandshakeConfig, FrameReassembler, PacketTransport, QosTracker, QuicClientConfig,
-        QuicControlSender, QuicTransport, TlsVerificationMode, decode_cursor_datagram,
-        parse_fingerprint_hex, payload_type_to_codec,
+        QuicControlSender, QuicTransport, TlsVerificationMode, decode_audio_datagram,
+        decode_cursor_datagram, parse_fingerprint_hex, payload_type_to_codec,
     };
     use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 
@@ -40,6 +41,7 @@ mod runner {
         height: u32,
         transport: QuicTransport,
         control_tx: QuicControlSender,
+        audio_slot: Option<Arc<LatestSlot<AudioPacket>>>,
         render_slot: Arc<LatestSlot<RenderFrame<DecodedGpuTexture>>>,
         shutdown: Arc<AtomicBool>,
         window: RenderWindowHandle,
@@ -71,12 +73,17 @@ mod runner {
             VideoCodec::Av1 => vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
             VideoCodec::Hevc => vec![VideoCodec::Hevc, VideoCodec::H264],
         };
+        let mut features = FeatureFlags::INTRA_REFRESH
+            .union(FeatureFlags::CURSOR_SHAPE)
+            .union(FeatureFlags::FEC)
+            .union(FeatureFlags::MULTI_MONITOR);
+        if options.audio_enabled {
+            features = features.union(FeatureFlags::AUDIO_OPUS);
+        }
         let hs_cfg = ClientHandshakeConfig {
             auth_token: options.token.clone(),
             preferred_codecs: preferred,
-            features: FeatureFlags::INTRA_REFRESH
-                .union(FeatureFlags::CURSOR_SHAPE)
-                .union(FeatureFlags::FEC),
+            features,
             display_hint: DisplayConfig {
                 monitor_id: 0,
                 width: 1920,
@@ -106,7 +113,7 @@ mod runner {
         let shutdown = Arc::new(AtomicBool::new(false));
         let render_cfg = RenderWindowConfig {
             title: format!(
-                "RustDesk-Next M4 Remote ({:?} {}x{})",
+                "RustDesk-Next M5 Remote ({:?} {}x{})",
                 session.codec, session.display.width, session.display.height
             ),
             render: RenderConfig {
@@ -124,6 +131,12 @@ mod runner {
         let slot_ref = Arc::clone(&render_slot);
         let shut_ref = Arc::clone(&shutdown);
         let dev_ref = device.clone();
+        let audio_slot = if session.features.contains(FeatureFlags::AUDIO_OPUS) {
+            Some(Arc::new(LatestSlot::<AudioPacket>::new()))
+        } else {
+            None
+        };
+        let audio_slot_ref = audio_slot.clone();
         let mut transport_slot = Some(transport);
 
         let ui_res = run_render_window_with_input(
@@ -143,17 +156,12 @@ mod runner {
                         height: session.display.height,
                         transport,
                         control_tx: control_tx.clone(),
+                        audio_slot: audio_slot_ref.clone(),
                         render_slot: slot_ref,
-                        shutdown: shut_ref,
+                        shutdown: Arc::clone(&shut_ref),
                         window,
                     };
-                    if let Ok(handle) = thread::Builder::new()
-                        .name("rdx-client-media-ctrl".to_owned())
-                        .spawn(move || run_media_and_control(ctx))
-                        && let Ok(mut list) = handles_ref.lock()
-                    {
-                        list.push(handle);
-                    }
+                    spawn_client_workers(ctx, audio_slot_ref, shut_ref, handles_ref);
                 },
                 on_input: move |ev| {
                     let _ = input_tx.try_send_control(ControlMessage::Input(ev));
@@ -163,12 +171,38 @@ mod runner {
 
         shutdown.store(true, Ordering::Release);
         render_slot.close();
+        if let Some(slot) = audio_slot {
+            slot.close();
+        }
         if let Ok(mut list) = media_handles.lock() {
             for handle in list.drain(..) {
                 let _ = handle.join();
             }
         }
         ui_res.context("remote render window loop failed")
+    }
+
+    fn spawn_client_workers(
+        ctx: MediaCtx,
+        audio_slot: Option<Arc<LatestSlot<AudioPacket>>>,
+        shutdown: Arc<AtomicBool>,
+        handles: Arc<std::sync::Mutex<Vec<thread::JoinHandle<()>>>>,
+    ) {
+        if let Some(slot) = audio_slot
+            && let Ok(handle) = thread::Builder::new()
+                .name("rdx-client-audio".to_owned())
+                .spawn(move || run_audio_playback(slot, shutdown))
+            && let Ok(mut list) = handles.lock()
+        {
+            list.push(handle);
+        }
+        if let Ok(handle) = thread::Builder::new()
+            .name("rdx-client-media-ctrl".to_owned())
+            .spawn(move || run_media_and_control(ctx))
+            && let Ok(mut list) = handles.lock()
+        {
+            list.push(handle);
+        }
     }
 
     fn resolve_tls_mode(options: &ClientOptions) -> Result<TlsVerificationMode> {
@@ -273,7 +307,41 @@ mod runner {
             }
             return;
         }
+        if datagram.header().payload_type == MediaPayloadType::AudioOpus {
+            if let Some(slot) = &ctx.audio_slot
+                && let Ok((capture_ts_us, payload)) = decode_audio_datagram(&datagram)
+            {
+                slot.push(AudioPacket {
+                    capture_ts_us,
+                    payload,
+                });
+            }
+            return;
+        }
         process_video_datagram(ctx, state, datagram);
+    }
+
+    fn run_audio_playback(slot: Arc<LatestSlot<AudioPacket>>, shutdown: Arc<AtomicBool>) {
+        let Ok(_com) = ComMtaGuard::new() else {
+            return;
+        };
+        let _mmcss = MmcssGuard::register();
+        let Ok(mut player) = WasapiAudioPlayer::new() else {
+            tracing::info!("WASAPI audio render unavailable; continuing muted");
+            return;
+        };
+        while !shutdown.load(Ordering::Acquire) {
+            let Some(packet) = slot.wait_take(Duration::from_millis(50)) else {
+                continue;
+            };
+            if matches!(player.play(&packet), Err(audio::AudioError::DeviceLost)) {
+                if let Ok(new_player) = WasapiAudioPlayer::new() {
+                    player = new_player;
+                } else {
+                    break;
+                }
+            }
+        }
     }
 
     fn process_video_datagram(

@@ -57,7 +57,11 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "protocol",
+ "rusty-opus",
  "thiserror 2.0.21",
+ "tracing",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -159,6 +163,7 @@ name = "client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "audio",
  "bytes",
  "capture",
  "codec",
@@ -398,6 +403,7 @@ name = "host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "audio",
  "bytes",
  "capture",
  "codec",
@@ -1214,6 +1220,12 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rusty-opus"
+version = "1.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17c21419cfe99ac0af2f70e7b766530676e82a483240d112d2bf2062e7c4d298"
 
 [[package]]
 name = "semver"

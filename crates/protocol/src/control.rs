@@ -2,10 +2,11 @@
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
+use crate::display::{decode_monitor_list, encode_monitor_list};
 use crate::wire::ByteReader;
 use crate::{
-    CursorShape, FeatureFlags, InputEvent, PROTOCOL_MAGIC, ProtocolError, ProtocolVersion,
-    VideoCodec,
+    CursorShape, FeatureFlags, InputEvent, MonitorInfo, PROTOCOL_MAGIC, ProtocolError,
+    ProtocolVersion, VideoCodec,
 };
 
 /// Fixed length of a control frame header (`magic: 4B` + `body_len: u32` + `kind: u8`).
@@ -229,6 +230,13 @@ pub enum ControlMessage {
     },
     /// Graceful session shutdown signal.
     Disconnect,
+    /// Authoritative list of host display outputs for multi-monitor switching.
+    MonitorList(Vec<MonitorInfo>),
+    /// Client request to switch the active host capture monitor.
+    SelectMonitor {
+        /// Zero-based DXGI output identifier.
+        monitor_id: u32,
+    },
 }
 
 impl ControlMessage {
@@ -247,6 +255,8 @@ impl ControlMessage {
             Self::Pong(_) => 9,
             Self::SessionError { .. } => 10,
             Self::Disconnect => 11,
+            Self::MonitorList(_) => 12,
+            Self::SelectMonitor { .. } => 13,
         }
     }
 
@@ -365,6 +375,11 @@ impl ControlMessage {
             }
             Self::SessionError { code, message } => encode_session_error(*code, message, dst),
             Self::Disconnect => Ok(()),
+            Self::MonitorList(monitors) => encode_monitor_list(monitors, dst),
+            Self::SelectMonitor { monitor_id } => {
+                dst.put_u32(*monitor_id);
+                Ok(())
+            }
         }
     }
 }
@@ -414,6 +429,10 @@ fn decode_body(kind: u8, body: &[u8]) -> Result<ControlMessage, ProtocolError> {
         }),
         10 => decode_session_error(&mut reader)?,
         11 => ControlMessage::Disconnect,
+        12 => ControlMessage::MonitorList(decode_monitor_list(&mut reader)?),
+        13 => ControlMessage::SelectMonitor {
+            monitor_id: reader.read_u32()?,
+        },
         _ => return Err(ProtocolError::UnknownMessageKind { kind }),
     };
     reader.ensure_empty()?;
@@ -634,6 +653,19 @@ mod tests {
                 message: "denied".to_owned(),
             },
             ControlMessage::Disconnect,
+            ControlMessage::MonitorList(vec![MonitorInfo {
+                monitor_id: 1,
+                left: -1920,
+                top: 0,
+                width: 1920,
+                height: 1080,
+                dpi_x: 96,
+                dpi_y: 96,
+                refresh_hz: 144,
+                is_primary: false,
+                name: r"\\.\DISPLAY2".to_owned(),
+            }]),
+            ControlMessage::SelectMonitor { monitor_id: 1 },
         ];
 
         for msg in messages {
