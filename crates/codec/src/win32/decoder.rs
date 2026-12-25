@@ -19,7 +19,7 @@ use windows_core::Interface;
 use crate::nalu::align_even_dimension;
 use crate::win32::mf_util::{
     DxgiDeviceManagerGuard, MfSessionGuard, MftOutputBufferGuard, codec_to_mf_guid,
-    enumerate_decoder_mfts, pack_u32_pair, variant_bool,
+    enumerate_decoder_mfts, mft_friendly_name, pack_u32_pair, variant_bool,
 };
 use crate::{CodecError, DecodedFrame, DecoderConfig, EncodedFrame, VideoDecoder};
 
@@ -58,10 +58,11 @@ impl AsRef<ID3D11Texture2D> for DecodedGpuTexture {
 
 /// Low-latency Media Foundation DXVA hardware decoder bound to a shared `ID3D11Device`.
 pub struct MfVideoDecoder {
-    _session: MfSessionGuard,
-    _dxgi_manager: DxgiDeviceManagerGuard,
-    activate: IMFActivate,
     transform: IMFTransform,
+    activate: IMFActivate,
+    _dxgi_manager: DxgiDeviceManagerGuard,
+    // Declared last so `MFShutdown`/`CoUninitialize` runs after all COM interfaces drop.
+    _session: MfSessionGuard,
     _config: DecoderConfig,
 }
 
@@ -83,39 +84,38 @@ impl MfVideoDecoder {
             guidSubtype: in_guid,
         };
         let activates = enumerate_decoder_mfts(Some(&in_info))?;
-        let activate = activates
-            .into_iter()
-            .next()
-            .ok_or(CodecError::UnsupportedCodec(config.codec))?;
-
-        // SAFETY: Activates the hardware decoder COM object returned by `MFTEnumEx`.
-        let transform: IMFTransform =
-            unsafe { activate.ActivateObject() }.map_err(|err| CodecError::Platform {
-                code: err.code().0,
-                context: "IMFActivate::ActivateObject(decoder)",
-            })?;
-        enable_low_latency(&transform);
-        let manager_ptr = dxgi_manager.raw().as_raw() as usize;
-        // SAFETY: `dxgi_manager` remains alive inside `Self` for the full lifetime of `transform`.
-        let _ = unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager_ptr) };
-
-        // MF decoders MUST configure input type before output type.
-        configure_decoder_input(&transform, &config, in_guid)?;
-        select_nv12_output_type(&transform)?;
-
-        // SAFETY: Transitions the decoder MFT into active streaming state.
-        unsafe {
-            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        let mut last_err = None;
+        for activate in activates {
+            let name = mft_friendly_name(&activate);
+            match try_init_decoder_candidate(&activate, &dxgi_manager, &config, in_guid) {
+                Ok(transform) => {
+                    tracing::info!(
+                        decoder = %name,
+                        codec = ?config.codec,
+                        "initialized Media Foundation video decoder"
+                    );
+                    return Ok(Self {
+                        _session: session,
+                        _dxgi_manager: dxgi_manager,
+                        activate,
+                        transform,
+                        _config: config,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        decoder = %name,
+                        codec = ?config.codec,
+                        error = %err,
+                        "decoder MFT candidate failed; trying next"
+                    );
+                    // SAFETY: Releases any partially activated COM object before moving on.
+                    let _ = unsafe { activate.ShutdownObject() };
+                    last_err = Some(err);
+                }
+            }
         }
-
-        Ok(Self {
-            _session: session,
-            _dxgi_manager: dxgi_manager,
-            activate,
-            transform,
-            _config: config,
-        })
+        Err(last_err.unwrap_or(CodecError::UnsupportedCodec(config.codec)))
     }
 
     fn pull_output(
@@ -201,6 +201,33 @@ impl Drop for MfVideoDecoder {
             let _ = self.activate.ShutdownObject();
         }
     }
+}
+
+fn try_init_decoder_candidate(
+    activate: &IMFActivate,
+    dxgi_manager: &DxgiDeviceManagerGuard,
+    config: &DecoderConfig,
+    in_guid: windows_core::GUID,
+) -> Result<IMFTransform, CodecError> {
+    // SAFETY: Activates the decoder COM object returned by `MFTEnumEx`.
+    let transform: IMFTransform =
+        unsafe { activate.ActivateObject() }.map_err(|err| CodecError::Platform {
+            code: err.code().0,
+            context: "IMFActivate::ActivateObject(decoder)",
+        })?;
+    enable_low_latency(&transform);
+    let manager_ptr = dxgi_manager.raw().as_raw() as usize;
+    // SAFETY: `dxgi_manager` remains alive inside `MfVideoDecoder` for the lifetime of `transform`.
+    let _ = unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager_ptr) };
+    // MF decoders MUST configure input type before output type.
+    configure_decoder_input(&transform, config, in_guid)?;
+    select_nv12_output_type(&transform)?;
+    // SAFETY: Transitions the decoder MFT into active streaming state.
+    unsafe {
+        let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    }
+    Ok(transform)
 }
 
 fn enable_low_latency(transform: &IMFTransform) {

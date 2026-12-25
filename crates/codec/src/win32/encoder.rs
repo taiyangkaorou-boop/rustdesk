@@ -15,11 +15,10 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint,
-    MFT_CATEGORY_VIDEO_ENCODER, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_LowDelayVBR,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, eAVEncCommonRateControlMode_LowDelayVBR,
     eAVEncCommonRateControlMode_PeakConstrainedVBR,
 };
 use windows_core::Interface;
@@ -27,18 +26,19 @@ use windows_core::Interface;
 use crate::nalu::{align_even_dimension, is_keyframe_bitstream};
 use crate::win32::mf_util::{
     DxgiDeviceManagerGuard, MfSessionGuard, MftOutputBufferGuard, codec_to_mf_guid,
-    enumerate_hardware_mfts, pack_u32_pair, variant_bool, variant_u32,
+    enumerate_encoder_mfts_for_device, mft_friendly_name, pack_u32_pair, variant_bool, variant_u32,
 };
 use crate::{CodecError, EncodeInput, EncodedFrame, EncoderConfig, VideoEncoder};
 
 /// Low-latency Media Foundation hardware encoder operating on GPU NV12 textures.
 pub struct MfVideoEncoder {
-    _session: MfSessionGuard,
-    _dxgi_manager: DxgiDeviceManagerGuard,
-    activate: IMFActivate,
     transform: IMFTransform,
     codec_api: Option<ICodecAPI>,
     event_gen: Option<IMFMediaEventGenerator>,
+    activate: IMFActivate,
+    _dxgi_manager: DxgiDeviceManagerGuard,
+    // Declared last so `MFShutdown`/`CoUninitialize` runs after all COM interfaces drop.
+    _session: MfSessionGuard,
     output_provides_samples: bool,
     config: EncoderConfig,
     next_frame_id: u32,
@@ -63,50 +63,45 @@ impl MfVideoEncoder {
             guidMajorType: MFMediaType_Video,
             guidSubtype: out_guid,
         };
-        let activates = enumerate_hardware_mfts(MFT_CATEGORY_VIDEO_ENCODER, None, Some(&out_info))?;
-        let activate = activates
-            .into_iter()
-            .next()
-            .ok_or(CodecError::UnsupportedCodec(config.codec))?;
-
-        // SAFETY: Activates the hardware encoder COM object returned by `MFTEnumEx`.
-        let transform: IMFTransform =
-            unsafe { activate.ActivateObject() }.map_err(|err| CodecError::Platform {
-                code: err.code().0,
-                context: "IMFActivate::ActivateObject(encoder)",
-            })?;
-        let event_gen = unlock_async_if_needed(&transform)?;
-        let manager_ptr = dxgi_manager.raw().as_raw() as usize;
-        // SAFETY: `dxgi_manager` remains alive inside `Self` for the full lifetime of `transform`.
-        let _ = unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager_ptr) };
-
-        let codec_api: Option<ICodecAPI> = transform.cast().ok();
-        if let Some(api) = &codec_api {
-            configure_low_latency(api, &config);
+        let activates = enumerate_encoder_mfts_for_device(&device, &out_info)?;
+        let mut last_err = None;
+        for activate in activates {
+            let name = mft_friendly_name(&activate);
+            match try_init_encoder_candidate(&activate, &dxgi_manager, &config, out_guid) {
+                Ok(parts) => {
+                    tracing::info!(
+                        encoder = %name,
+                        codec = ?config.codec,
+                        "initialized Media Foundation video encoder"
+                    );
+                    return Ok(Self {
+                        _session: session,
+                        _dxgi_manager: dxgi_manager,
+                        activate,
+                        transform: parts.transform,
+                        codec_api: parts.codec_api,
+                        event_gen: parts.event_gen,
+                        output_provides_samples: parts.output_provides_samples,
+                        config,
+                        next_frame_id: 0,
+                        pending_keyframe: true,
+                        scratch: BytesMut::with_capacity(256 * 1024),
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        encoder = %name,
+                        codec = ?config.codec,
+                        error = %err,
+                        "encoder MFT candidate failed; trying next"
+                    );
+                    // SAFETY: Releases any partially activated COM object before moving on.
+                    let _ = unsafe { activate.ShutdownObject() };
+                    last_err = Some(err);
+                }
+            }
         }
-        // MF encoders MUST configure output type before input type.
-        configure_encoder_types(&transform, &config, out_guid)?;
-        let output_provides_samples = query_provides_samples(&transform)?;
-
-        // SAFETY: Transitions the MFT into active streaming state.
-        unsafe {
-            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-        }
-
-        Ok(Self {
-            _session: session,
-            _dxgi_manager: dxgi_manager,
-            activate,
-            transform,
-            codec_api,
-            event_gen,
-            output_provides_samples,
-            config,
-            next_frame_id: 0,
-            pending_keyframe: true,
-            scratch: BytesMut::with_capacity(256 * 1024),
-        })
+        Err(last_err.unwrap_or(CodecError::UnsupportedCodec(config.codec)))
     }
 
     /// Creates a hardware encoder, automatically falling back from HEVC to H.264 when needed.
@@ -285,6 +280,49 @@ impl Drop for MfVideoEncoder {
             let _ = self.activate.ShutdownObject();
         }
     }
+}
+
+struct InitEncoderParts {
+    transform: IMFTransform,
+    codec_api: Option<ICodecAPI>,
+    event_gen: Option<IMFMediaEventGenerator>,
+    output_provides_samples: bool,
+}
+
+fn try_init_encoder_candidate(
+    activate: &IMFActivate,
+    dxgi_manager: &DxgiDeviceManagerGuard,
+    config: &EncoderConfig,
+    out_guid: windows_core::GUID,
+) -> Result<InitEncoderParts, CodecError> {
+    // SAFETY: Activates the encoder COM object returned by `MFTEnum2`/`MFTEnumEx`.
+    let transform: IMFTransform =
+        unsafe { activate.ActivateObject() }.map_err(|err| CodecError::Platform {
+            code: err.code().0,
+            context: "IMFActivate::ActivateObject(encoder)",
+        })?;
+    let event_gen = unlock_async_if_needed(&transform)?;
+    let manager_ptr = dxgi_manager.raw().as_raw() as usize;
+    // SAFETY: `dxgi_manager` remains alive inside `MfVideoEncoder` for the lifetime of `transform`.
+    let _ = unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager_ptr) };
+    let codec_api: Option<ICodecAPI> = transform.cast().ok();
+    if let Some(api) = &codec_api {
+        configure_low_latency(api, config);
+    }
+    // MF encoders MUST configure output type before input type.
+    configure_encoder_types(&transform, config, out_guid)?;
+    let output_provides_samples = query_provides_samples(&transform)?;
+    // SAFETY: Transitions the MFT into active streaming state.
+    unsafe {
+        let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    }
+    Ok(InitEncoderParts {
+        transform,
+        codec_api,
+        event_gen,
+        output_provides_samples,
+    })
 }
 
 fn encode_async(

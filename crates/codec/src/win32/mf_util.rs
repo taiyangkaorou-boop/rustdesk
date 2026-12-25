@@ -7,12 +7,15 @@ use std::ptr;
 use protocol::VideoCodec;
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, VARIANT_BOOL};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFDXGIDeviceManager, MF_VERSION, MFCreateDXGIDeviceManager, MFMediaType_Video,
-    MFSTARTUP_LITE, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER,
+    IMFActivate, IMFAttributes, IMFDXGIDeviceManager, MF_VERSION, MFCreateAttributes,
+    MFCreateDXGIDeviceManager, MFMediaType_Video, MFSTARTUP_FULL, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
     MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_OUTPUT_DATA_BUFFER,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
+    MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnum2, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_HEVC,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -20,7 +23,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
 };
-use windows_core::GUID;
+use windows_core::{GUID, Interface, PWSTR};
 
 use crate::CodecError;
 
@@ -49,7 +52,7 @@ impl MfSessionGuard {
         };
 
         // SAFETY: `MFStartup` initializes Media Foundation reference count for this process.
-        let mf_res = unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) };
+        let mf_res = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) };
         if let Err(err) = mf_res {
             if should_uninit_com {
                 // SAFETY: Roll back COM initialization performed immediately above.
@@ -188,6 +191,55 @@ pub(crate) fn variant_u32(value: u32) -> VARIANT {
     }
 }
 
+/// Returns the friendly display name of an `IMFActivate` MFT candidate for diagnostics.
+pub(crate) fn mft_friendly_name(activate: &IMFActivate) -> String {
+    let mut name_ptr = PWSTR::null();
+    let mut name_len = 0u32;
+    // SAFETY: `name_ptr` receives a `CoTaskMemAlloc`-owned UTF-16 string freed below.
+    let res = unsafe {
+        activate.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut name_ptr, &mut name_len)
+    };
+    if res.is_err() || name_ptr.is_null() {
+        return "<unknown MFT>".to_owned();
+    }
+    // SAFETY: `name_ptr` points to `name_len` valid UTF-16 code units allocated by COM.
+    let slice = unsafe { std::slice::from_raw_parts(name_ptr.0, name_len as usize) };
+    let text = String::from_utf16_lossy(slice);
+    // SAFETY: Matches the COM allocation returned by `GetAllocatedString`.
+    unsafe { CoTaskMemFree(Some(name_ptr.0.cast::<c_void>())) };
+    text
+}
+
+/// Enumerates encoder MFT candidates matched to `device`'s adapter LUID first, then global
+/// hardware encoders, then sync/local encoders as a resilient fallback.
+pub(crate) fn enumerate_encoder_mfts_for_device(
+    device: &ID3D11Device,
+    output: &MFT_REGISTER_TYPE_INFO,
+) -> Result<Vec<IMFActivate>, CodecError> {
+    let mut candidates = Vec::new();
+    let hw_flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+
+    if let Some(luid_bytes) = device_adapter_luid_bytes(device)
+        && let Ok(matched) =
+            enumerate_mfts_for_luid(MFT_CATEGORY_VIDEO_ENCODER, hw_flags, output, &luid_bytes)
+    {
+        candidates.extend(matched);
+    }
+    if candidates.is_empty()
+        && let Ok(hw) =
+            enumerate_mfts_with_flags(MFT_CATEGORY_VIDEO_ENCODER, hw_flags, None, Some(output))
+    {
+        candidates.extend(hw);
+    }
+    let sync_flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+    if let Ok(sync) =
+        enumerate_mfts_with_flags(MFT_CATEGORY_VIDEO_ENCODER, sync_flags, None, Some(output))
+    {
+        candidates.extend(sync);
+    }
+    Ok(candidates)
+}
+
 /// Enumerates hardware Media Foundation transforms matching the requested category and media types.
 pub(crate) fn enumerate_hardware_mfts(
     category: GUID,
@@ -204,16 +256,73 @@ pub(crate) fn enumerate_decoder_mfts(
     input: Option<&MFT_REGISTER_TYPE_INFO>,
 ) -> Result<Vec<IMFActivate>, CodecError> {
     let sync_flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-    let sync = enumerate_mfts_with_flags(MFT_CATEGORY_VIDEO_DECODER, sync_flags, input, None)?;
-    if !sync.is_empty() {
-        return Ok(sync);
+    let mut candidates =
+        enumerate_mfts_with_flags(MFT_CATEGORY_VIDEO_DECODER, sync_flags, input, None)?;
+    if let Ok(hw) = enumerate_hardware_mfts(MFT_CATEGORY_VIDEO_DECODER, input, None) {
+        candidates.extend(hw);
     }
-    enumerate_hardware_mfts(MFT_CATEGORY_VIDEO_DECODER, input, None)
+    Ok(candidates)
+}
+
+fn device_adapter_luid_bytes(device: &ID3D11Device) -> Option<[u8; 8]> {
+    let dxgi_dev: IDXGIDevice = device.cast().ok()?;
+    // SAFETY: `dxgi_dev` is a valid D3D11/DXGI device interface.
+    let adapter = unsafe { dxgi_dev.GetAdapter() }.ok()?;
+    // SAFETY: Queries the adapter descriptor containing `AdapterLuid`.
+    let desc = unsafe { adapter.GetDesc() }.ok()?;
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&desc.AdapterLuid.LowPart.to_ne_bytes());
+    bytes[4..].copy_from_slice(&desc.AdapterLuid.HighPart.to_ne_bytes());
+    Some(bytes)
+}
+
+fn enumerate_mfts_for_luid(
+    category: GUID,
+    flags: MFT_ENUM_FLAG,
+    output: &MFT_REGISTER_TYPE_INFO,
+    luid_bytes: &[u8; 8],
+) -> Result<Vec<IMFActivate>, CodecError> {
+    let mut attrs: Option<IMFAttributes> = None;
+    // SAFETY: Allocates an attribute store holding the single `MFT_ENUM_ADAPTER_LUID` blob.
+    unsafe { MFCreateAttributes(&mut attrs, 1) }.map_err(|err| CodecError::Platform {
+        code: err.code().0,
+        context: "MFCreateAttributes(adapter_luid)",
+    })?;
+    let attrs = attrs.ok_or(CodecError::Platform {
+        code: -1,
+        context: "MFCreateAttributes returned null",
+    })?;
+    // SAFETY: `MFT_ENUM_ADAPTER_LUID` expects an 8-byte binary `LUID` blob.
+    unsafe { attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, luid_bytes) }.map_err(|err| {
+        CodecError::Platform {
+            code: err.code().0,
+            context: "IMFAttributes::SetBlob(MFT_ENUM_ADAPTER_LUID)",
+        }
+    })?;
+    let mut raw_array: *mut Option<IMFActivate> = ptr::null_mut();
+    let mut count = 0u32;
+    // SAFETY: `MFTEnum2` populates `raw_array` via `CoTaskMemAlloc`; freed by `collect_mft_array`.
+    unsafe {
+        MFTEnum2(
+            category,
+            flags,
+            None,
+            Some(ptr::from_ref(output)),
+            &attrs,
+            &mut raw_array,
+            &mut count,
+        )
+    }
+    .map_err(|err| CodecError::Platform {
+        code: err.code().0,
+        context: "MFTEnum2",
+    })?;
+    Ok(collect_mft_array(raw_array, count))
 }
 
 fn enumerate_mfts_with_flags(
     category: GUID,
-    flags: windows::Win32::Media::MediaFoundation::MFT_ENUM_FLAG,
+    flags: MFT_ENUM_FLAG,
     input: Option<&MFT_REGISTER_TYPE_INFO>,
     output: Option<&MFT_REGISTER_TYPE_INFO>,
 ) -> Result<Vec<IMFActivate>, CodecError> {
@@ -221,7 +330,7 @@ fn enumerate_mfts_with_flags(
     let mut count = 0u32;
 
     // SAFETY: `raw_array` and `count` are valid out-parameters; Media Foundation allocates
-    // `raw_array` via `CoTaskMemAlloc` and we free it below with `CoTaskMemFree`.
+    // `raw_array` via `CoTaskMemAlloc` and `collect_mft_array` frees it with `CoTaskMemFree`.
     unsafe {
         MFTEnumEx(
             category,
@@ -236,7 +345,10 @@ fn enumerate_mfts_with_flags(
         code: err.code().0,
         context: "MFTEnumEx",
     })?;
+    Ok(collect_mft_array(raw_array, count))
+}
 
+fn collect_mft_array(raw_array: *mut Option<IMFActivate>, count: u32) -> Vec<IMFActivate> {
     let mut result = Vec::with_capacity(count as usize);
     if !raw_array.is_null() && count > 0 {
         // SAFETY: `raw_array` contains `count` valid initialized `Option<IMFActivate>` elements.
@@ -248,10 +360,10 @@ fn enumerate_mfts_with_flags(
         }
     }
     if !raw_array.is_null() {
-        // SAFETY: Frees the buffer allocated by `MFTEnumEx` using the matching allocator.
+        // SAFETY: Frees the buffer allocated by `MFTEnumEx`/`MFTEnum2` using `CoTaskMemFree`.
         unsafe { CoTaskMemFree(Some(raw_array.cast::<c_void>())) };
     }
-    Ok(result)
+    result
 }
 
 /// Probes available hardware video encoders ordered by default preference (`HEVC`, `H264`).

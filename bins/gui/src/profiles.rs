@@ -229,22 +229,38 @@ pub fn save_to_path(path: &Path, cfg: &GuiConfig) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` if `ip` is a usable local LAN/host IPv4 address (excluding loopback,
+/// link-local, unspecified, and RFC 2544 / proxy FakeIP `198.18.0.0/15` ranges).
+#[must_use]
+pub const fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_fake_ip = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() && !is_fake_ip
+}
+
 /// Detects the preferred local LAN IPv4 address without sending network traffic.
 #[must_use]
 pub fn detect_local_ipv4() -> Ipv4Addr {
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-        return Ipv4Addr::LOCALHOST;
-    };
-    if sock.connect("8.8.8.8:80").is_err() {
-        return Ipv4Addr::LOCALHOST;
+    for target in [
+        "192.168.1.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "8.8.8.8:80",
+    ] {
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(addr) = sock.local_addr()
+            && let std::net::IpAddr::V4(v4) = addr.ip()
+            && is_usable_lan_ipv4(v4)
+        {
+            return v4;
+        }
     }
-    match sock.local_addr() {
-        Ok(addr) => match addr.ip() {
-            std::net::IpAddr::V4(v4) if !v4.is_unspecified() => v4,
-            _ => Ipv4Addr::LOCALHOST,
-        },
-        Err(_) => Ipv4Addr::LOCALHOST,
-    }
+    Ipv4Addr::LOCALHOST
 }
 
 /// Generates a random 9-character access token formatted as `XXX-XXX-XXX` using OS CSPRNG.
@@ -333,5 +349,16 @@ mod tests {
         assert_eq!(cfg.version, 1);
         assert!(!cfg.host.token.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_usable_lan_ipv4_rejects_fakeip_and_link_local() {
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(198, 19, 10, 5)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(169, 254, 1, 2)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::LOCALHOST));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::UNSPECIFIED));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(192, 168, 1, 100)));
+        assert!(is_usable_lan_ipv4(Ipv4Addr::new(10, 20, 30, 40)));
     }
 }
