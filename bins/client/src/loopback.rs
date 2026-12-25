@@ -209,6 +209,16 @@ mod runner {
         ui_result.context("render window loop failed")
     }
 
+    fn resolve_loopback_codec(preferred: VideoCodec) -> VideoCodec {
+        if preferred == VideoCodec::Hevc
+            && !codec::probe_hardware_decoders().contains(&VideoCodec::Hevc)
+        {
+            tracing::info!("HEVC DXVA decoder unavailable; using H.264 for loopback");
+            return VideoCodec::H264;
+        }
+        preferred
+    }
+
     fn run_capture_encode(
         ctx: CaptureThreadCtx,
         tx_meta: std::sync::mpsc::Sender<Result<(VideoCodec, u32, u32)>>,
@@ -230,7 +240,7 @@ mod runner {
             let info = capturer.output_info();
             let converter = D3d11ColorConverter::new(ctx.device.clone(), info.width, info.height, 3)?;
             let enc_cfg = EncoderConfig {
-                codec: ctx.options.codec,
+                codec: resolve_loopback_codec(ctx.options.codec),
                 width: converter.output_width(),
                 height: converter.output_height(),
                 target_fps: ctx.options.target_fps,
@@ -297,18 +307,21 @@ mod runner {
             return;
         };
         let _mmcss = MmcssGuard::register();
-        let Ok(mut decoder) = MfVideoDecoder::new(
+        let mut decoder = match MfVideoDecoder::new(
             ctx.device,
             DecoderConfig {
                 codec: ctx.codec,
                 width: ctx.width,
                 height: ctx.height,
             },
-        ) else {
-            tracing::error!("failed to initialize hardware video decoder");
-            ctx.shutdown.store(true, Ordering::Release);
-            ctx.window.request_redraw();
-            return;
+        ) {
+            Ok(dec) => dec,
+            Err(err) => {
+                tracing::error!(error = %err, codec = ?ctx.codec, "failed to initialize hardware video decoder");
+                ctx.shutdown.store(true, Ordering::Release);
+                ctx.window.request_redraw();
+                return;
+            }
         };
 
         while !ctx.shutdown.load(Ordering::Acquire) {

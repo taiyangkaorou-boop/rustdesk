@@ -55,6 +55,19 @@ mod runner {
         last_good_frame_id: u32,
     }
 
+    fn resolve_client_codecs(preferred: VideoCodec) -> Vec<VideoCodec> {
+        let probed = codec::probe_hardware_decoders();
+        let mut available = if probed.is_empty() {
+            vec![VideoCodec::Hevc, VideoCodec::H264]
+        } else {
+            probed
+        };
+        if let Some(pos) = available.iter().position(|c| *c == preferred) {
+            available.swap(0, pos);
+        }
+        available
+    }
+
     fn connect_and_handshake(
         addr: SocketAddr,
         options: &ClientOptions,
@@ -68,11 +81,7 @@ mod runner {
         })
         .context("failed to connect to remote host")?;
 
-        let preferred = match options.codec {
-            VideoCodec::H264 => vec![VideoCodec::H264, VideoCodec::Hevc],
-            VideoCodec::Av1 => vec![VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
-            VideoCodec::Hevc => vec![VideoCodec::Hevc, VideoCodec::H264],
-        };
+        let preferred = resolve_client_codecs(options.codec);
         let mut features = FeatureFlags::INTRA_REFRESH
             .union(FeatureFlags::CURSOR_SHAPE)
             .union(FeatureFlags::FEC)
@@ -225,18 +234,21 @@ mod runner {
         };
         let _mmcss = MmcssGuard::register();
 
-        let Ok(decoder) = MfVideoDecoder::new(
+        let decoder = match MfVideoDecoder::new(
             ctx.device.clone(),
             DecoderConfig {
                 codec: ctx.codec,
                 width: ctx.width,
                 height: ctx.height,
             },
-        ) else {
-            tracing::error!("failed to initialize remote hardware decoder");
-            ctx.shutdown.store(true, Ordering::Release);
-            ctx.window.request_redraw();
-            return;
+        ) {
+            Ok(dec) => dec,
+            Err(err) => {
+                tracing::error!(error = %err, codec = ?ctx.codec, "failed to initialize remote hardware decoder");
+                ctx.shutdown.store(true, Ordering::Release);
+                ctx.window.request_redraw();
+                return;
+            }
         };
 
         let mut state = DecodeState {

@@ -65,12 +65,27 @@ fn render_host_card(app: &mut RemoteDesktopApp, ui: &mut egui::Ui) {
         render_host_fingerprint_row(app, ui, &state);
         ui.add_space(10.0);
 
-        let invite_btn = egui::Button::new("复制一键邀请码 (rdx://)")
-            .min_size(egui::vec2(ui.available_width(), 34.0));
-        if ui.add(invite_btn).clicked() {
-            let uri = app.build_host_invite().format();
-            app.copy_text(ui.ctx(), uri, "一键邀请码");
-        }
+        let is_listening = matches!(state, HostRuntimeState::Listening { .. });
+        ui.horizontal(|ui| {
+            let invite_w = if is_listening {
+                (ui.available_width() - 8.0) * 0.52
+            } else {
+                ui.available_width()
+            };
+            let invite_btn =
+                egui::Button::new("复制一键邀请码 (rdx://)").min_size(egui::vec2(invite_w, 34.0));
+            if ui.add(invite_btn).clicked() {
+                let uri = app.build_host_invite().format();
+                app.copy_text(ui.ctx(), uri, "一键邀请码");
+            }
+            if is_listening {
+                let fill_btn = egui::Button::new("填入右侧本机自测")
+                    .min_size(egui::vec2(ui.available_width(), 34.0));
+                if ui.add(fill_btn).clicked() {
+                    app.fill_local_self_test();
+                }
+            }
+        });
         ui.add_space(8.0);
 
         let is_running = app.process_mgr.is_host_running();
@@ -94,12 +109,20 @@ fn render_host_card(app: &mut RemoteDesktopApp, ui: &mut egui::Ui) {
 }
 
 fn render_host_token_row(app: &mut RemoteDesktopApp, ui: &mut egui::Ui) {
-    theme::field_label(ui, "访问密码");
+    let is_running = app.process_mgr.is_host_running();
+    theme::field_label(
+        ui,
+        if is_running {
+            "访问密码（运行中已锁定，点刷新会重启生效）"
+        } else {
+            "访问密码"
+        },
+    );
     ui.horizontal(|ui| {
         let edit = egui::TextEdit::singleline(&mut app.config.host.token)
             .password(!app.show_host_token)
             .desired_width(140.0);
-        ui.add(edit);
+        ui.add_enabled(!is_running, edit);
         if ui
             .button(if app.show_host_token {
                 "隐藏"
@@ -113,9 +136,16 @@ fn render_host_token_row(app: &mut RemoteDesktopApp, ui: &mut egui::Ui) {
         if ui.button("刷新").clicked() {
             app.config.host.token = generate_access_token();
             app.save_config();
+            if is_running {
+                app.restart_host();
+            }
         }
         if ui.button("复制").clicked() {
-            let token = app.config.host.token.clone();
+            let token = app
+                .process_mgr
+                .active_host_token()
+                .unwrap_or(&app.config.host.token)
+                .to_owned();
             app.copy_text(ui.ctx(), token, "访问密码");
         }
     });

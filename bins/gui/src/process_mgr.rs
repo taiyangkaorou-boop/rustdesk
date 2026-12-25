@@ -104,6 +104,14 @@ pub struct ActiveClientInfo {
 struct ClientEntry {
     info: ActiveClientInfo,
     child: Child,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+
+struct PipeReaderCtx {
+    source: LogSource,
+    logs: Arc<Mutex<BoundedLogBuffer>>,
+    host_state: Option<Arc<Mutex<HostRuntimeState>>>,
+    client_error: Option<Arc<Mutex<Option<String>>>>,
 }
 
 struct ClientSpawnRequest {
@@ -118,6 +126,7 @@ struct ClientSpawnRequest {
 /// Manages the lifecycle, piped logs, and clean shutdown of `host.exe` and `client.exe`.
 pub struct ProcessManager {
     host_child: Option<Child>,
+    active_host_token: Option<String>,
     host_state: Arc<Mutex<HostRuntimeState>>,
     clients: Vec<ClientEntry>,
     next_session_id: u32,
@@ -136,11 +145,18 @@ impl ProcessManager {
     pub fn new() -> Self {
         Self {
             host_child: None,
+            active_host_token: None,
             host_state: Arc::new(Mutex::new(HostRuntimeState::Stopped)),
             clients: Vec::new(),
             next_session_id: 1,
             logs: Arc::new(Mutex::new(BoundedLogBuffer::default())),
         }
+    }
+
+    /// Returns the access token currently active on the running `host.exe`, if any.
+    #[must_use]
+    pub fn active_host_token(&self) -> Option<&str> {
+        self.active_host_token.as_deref()
     }
 
     /// Starts `host.exe` using the provided launch spec.
@@ -164,22 +180,30 @@ impl ProcessManager {
         );
         attach_pipe_reader(
             child.stdout.take(),
-            LogSource::Host,
-            Arc::clone(&self.logs),
-            Some(Arc::clone(&self.host_state)),
+            PipeReaderCtx {
+                source: LogSource::Host,
+                logs: Arc::clone(&self.logs),
+                host_state: Some(Arc::clone(&self.host_state)),
+                client_error: None,
+            },
         );
         attach_pipe_reader(
             child.stderr.take(),
-            LogSource::Host,
-            Arc::clone(&self.logs),
-            Some(Arc::clone(&self.host_state)),
+            PipeReaderCtx {
+                source: LogSource::Host,
+                logs: Arc::clone(&self.logs),
+                host_state: Some(Arc::clone(&self.host_state)),
+                client_error: None,
+            },
         );
+        self.active_host_token = Some(spec.preset.token.clone());
         self.host_child = Some(child);
         Ok(())
     }
 
     /// Stops the managed `host.exe` process if running.
     pub fn stop_host(&mut self) {
+        self.active_host_token = None;
         if let Some(mut child) = self.host_child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -296,12 +320,14 @@ impl ProcessManager {
         }
     }
 
-    /// Reaps exited child processes and updates host runtime status.
-    pub fn poll_processes(&mut self) {
+    /// Reaps exited child processes and returns user-facing error messages for failed exits.
+    pub fn poll_processes(&mut self) -> Vec<String> {
+        let mut failures = Vec::new();
         if let Some(child) = &mut self.host_child
             && let Ok(Some(status)) = child.try_wait()
         {
             self.host_child = None;
+            self.active_host_token = None;
             let mut state = self
                 .host_state
                 .lock()
@@ -309,7 +335,9 @@ impl ProcessManager {
             if status.success() {
                 *state = HostRuntimeState::Stopped;
             } else {
-                *state = HostRuntimeState::Failed(format!("host.exe 异常退出: {status}"));
+                let msg = format!("host.exe 异常退出: {status}");
+                *state = HostRuntimeState::Failed(msg.clone());
+                failures.push(msg);
             }
             drop(state);
             self.push_log(
@@ -322,25 +350,46 @@ impl ProcessManager {
                 format!("被控端进程已退出 ({status})"),
             );
         }
+        let logs = Arc::clone(&self.logs);
         self.clients
             .retain_mut(|entry| match entry.child.try_wait() {
                 Ok(None) => true,
                 Ok(Some(status)) => {
+                    let err_hint = entry
+                        .last_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    if !status.success() {
+                        let detail = err_hint
+                            .as_deref()
+                            .unwrap_or("请查看“运行日志”标签页了解详情");
+                        failures.push(format!(
+                            "会话 #{} 连接失败: {detail}",
+                            entry.info.session_id
+                        ));
+                    }
                     let msg = format!(
                         "会话 #{} ({}) 已退出: {status}",
                         entry.info.session_id, entry.info.target
                     );
-                    let mut buf = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
-                    buf.push(LogEntry {
-                        timestamp: format_hms(unix_now_secs()),
-                        source: LogSource::Gui,
-                        level: LogLevel::Info,
-                        message: msg,
-                    });
+                    logs.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(LogEntry {
+                            timestamp: format_hms(unix_now_secs()),
+                            source: LogSource::Gui,
+                            level: if status.success() {
+                                LogLevel::Info
+                            } else {
+                                LogLevel::Error
+                            },
+                            message: msg,
+                        });
                     false
                 }
                 Err(_) => false,
             });
+        failures
     }
 
     /// Returns a snapshot of the current host runtime state.
@@ -414,17 +463,24 @@ impl ProcessManager {
             LogLevel::Info,
             format!("已启动会话 #{session_id} -> {} (PID={pid})", req.target),
         );
+        let last_error = Arc::new(Mutex::new(None));
         attach_pipe_reader(
             child.stdout.take(),
-            LogSource::Client(session_id),
-            Arc::clone(&self.logs),
-            None,
+            PipeReaderCtx {
+                source: LogSource::Client(session_id),
+                logs: Arc::clone(&self.logs),
+                host_state: None,
+                client_error: Some(Arc::clone(&last_error)),
+            },
         );
         attach_pipe_reader(
             child.stderr.take(),
-            LogSource::Client(session_id),
-            Arc::clone(&self.logs),
-            None,
+            PipeReaderCtx {
+                source: LogSource::Client(session_id),
+                logs: Arc::clone(&self.logs),
+                host_state: None,
+                client_error: Some(Arc::clone(&last_error)),
+            },
         );
         self.clients.push(ClientEntry {
             info: ActiveClientInfo {
@@ -436,6 +492,7 @@ impl ProcessManager {
                 is_loopback: req.is_loopback,
             },
             child,
+            last_error,
         });
         Ok(session_id)
     }
@@ -589,37 +646,55 @@ fn spawn_piped_command(bin: &Path, args: &[String]) -> io::Result<Child> {
     cmd.spawn()
 }
 
-fn attach_pipe_reader<R: Read + Send + 'static>(
-    pipe: Option<R>,
-    source: LogSource,
-    logs: Arc<Mutex<BoundedLogBuffer>>,
-    host_state: Option<Arc<Mutex<HostRuntimeState>>>,
-) {
+fn attach_pipe_reader<R: Read + Send + 'static>(pipe: Option<R>, ctx: PipeReaderCtx) {
     let Some(stream) = pipe else {
         return;
     };
     let _ = thread::Builder::new()
-        .name(format!("rdx-gui-{}-io", source.label().to_lowercase()))
+        .name(format!("rdx-gui-{}-io", ctx.source.label().to_lowercase()))
         .spawn(move || {
             let reader = BufReader::new(stream);
             for line in reader.lines().map_while(Result::ok) {
                 let clean = strip_ansi_codes(&line);
-                if let Some(state_arc) = &host_state
+                if let Some(state_arc) = &ctx.host_state
                     && let Some(event) = parse_host_log_line(&clean)
                 {
                     apply_host_event(state_arc, event);
                 }
+                if let Some(err_arc) = &ctx.client_error
+                    && let Some(hint) = extract_client_error_hint(&clean)
+                {
+                    *err_arc.lock().unwrap_or_else(PoisonError::into_inner) = Some(hint);
+                }
                 let level = infer_log_level(&clean);
-                logs.lock()
+                ctx.logs
+                    .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(LogEntry {
                         timestamp: format_hms(unix_now_secs()),
-                        source,
+                        source: ctx.source,
                         level,
                         message: clean,
                     });
             }
         });
+}
+
+/// Extracts a concise user-facing failure reason from a `client.exe` log line.
+#[must_use]
+pub fn extract_client_error_hint(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed == "Caused by:" {
+        return None;
+    }
+    if trimmed.contains("handshake rejected")
+        || trimmed.contains("platform capture error")
+        || trimmed.contains("failed to initialize")
+        || trimmed.starts_with("Error:")
+    {
+        return Some(trimmed.to_owned());
+    }
+    None
 }
 
 fn apply_host_event(state_arc: &Arc<Mutex<HostRuntimeState>>, event: HostLogEvent) {
@@ -699,5 +774,25 @@ mod tests {
         assert!(!args.contains(&"--insecure".to_owned()));
         assert!(args.contains(&"--vsync".to_owned()));
         assert!(args.contains(&"--no-audio".to_owned()));
+    }
+
+    #[test]
+    fn extract_client_error_hint_prefers_specific_error_lines() {
+        assert_eq!(extract_client_error_hint("Caused by:"), None);
+        assert_eq!(
+            extract_client_error_hint(
+                "  handshake rejected (Unauthorized): invalid session auth token"
+            ),
+            Some("handshake rejected (Unauthorized): invalid session auth token".to_owned())
+        );
+        assert_eq!(
+            extract_client_error_hint(
+                "Error: platform capture error (0x80070005): IDXGIOutput1::DuplicateOutput"
+            ),
+            Some(
+                "Error: platform capture error (0x80070005): IDXGIOutput1::DuplicateOutput"
+                    .to_owned()
+            )
+        );
     }
 }

@@ -10,9 +10,9 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFDXGIDeviceManager, MF_VERSION, MFCreateDXGIDeviceManager, MFMediaType_Video,
     MFSTARTUP_LITE, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
-    MFVideoFormat_HEVC,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_OUTPUT_DATA_BUFFER,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -194,9 +194,31 @@ pub(crate) fn enumerate_hardware_mfts(
     input: Option<&MFT_REGISTER_TYPE_INFO>,
     output: Option<&MFT_REGISTER_TYPE_INFO>,
 ) -> Result<Vec<IMFActivate>, CodecError> {
+    let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+    enumerate_mfts_with_flags(category, flags, input, output)
+}
+
+/// Enumerates video decoder MFTs preferring Windows inbox DXVA sync decoders, with hardware async
+/// fallback.
+pub(crate) fn enumerate_decoder_mfts(
+    input: Option<&MFT_REGISTER_TYPE_INFO>,
+) -> Result<Vec<IMFActivate>, CodecError> {
+    let sync_flags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
+    let sync = enumerate_mfts_with_flags(MFT_CATEGORY_VIDEO_DECODER, sync_flags, input, None)?;
+    if !sync.is_empty() {
+        return Ok(sync);
+    }
+    enumerate_hardware_mfts(MFT_CATEGORY_VIDEO_DECODER, input, None)
+}
+
+fn enumerate_mfts_with_flags(
+    category: GUID,
+    flags: windows::Win32::Media::MediaFoundation::MFT_ENUM_FLAG,
+    input: Option<&MFT_REGISTER_TYPE_INFO>,
+    output: Option<&MFT_REGISTER_TYPE_INFO>,
+) -> Result<Vec<IMFActivate>, CodecError> {
     let mut raw_array: *mut Option<IMFActivate> = ptr::null_mut();
     let mut count = 0u32;
-    let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
 
     // SAFETY: `raw_array` and `count` are valid out-parameters; Media Foundation allocates
     // `raw_array` via `CoTaskMemAlloc` and we free it below with `CoTaskMemFree`.
@@ -271,7 +293,7 @@ pub fn probe_hardware_decoders() -> Vec<VideoCodec> {
             guidMajorType: MFMediaType_Video,
             guidSubtype: guid,
         };
-        if let Ok(mfts) = enumerate_hardware_mfts(MFT_CATEGORY_VIDEO_DECODER, Some(&in_info), None)
+        if let Ok(mfts) = enumerate_decoder_mfts(Some(&in_info))
             && !mfts.is_empty()
         {
             found.push(codec);

@@ -58,9 +58,11 @@ pub fn configure_fonts_and_style(ctx: &egui::Context) {
     visuals.widgets.active.corner_radius = CornerRadius::same(6);
     visuals.selection.bg_fill = ACCENT_BLUE.linear_multiply(0.35);
     visuals.selection.stroke = Stroke::new(1.0, ACCENT_BLUE);
-    ctx.set_visuals(visuals);
 
-    let mut style = (*ctx.global_style()).clone();
+    let mut style = egui::Style {
+        visuals,
+        ..egui::Style::default()
+    };
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.indent = 16.0;
@@ -83,7 +85,8 @@ pub fn configure_fonts_and_style(ctx: &egui::Context) {
         TextStyle::Monospace,
         FontId::new(12.5, FontFamily::Monospace),
     );
-    ctx.set_global_style(style);
+    ctx.set_style_of(egui::Theme::Dark, style);
+    ctx.set_theme(egui::Theme::Dark);
 }
 
 /// Returns the standard elevated card frame used across views.

@@ -162,9 +162,14 @@ impl RemoteDesktopApp {
             } => Some(cert_fingerprint),
             _ => None,
         };
+        let token = self
+            .process_mgr
+            .active_host_token()
+            .unwrap_or(&self.config.host.token)
+            .to_owned();
         InviteUri {
             addr,
-            token: self.config.host.token.clone(),
+            token,
             cert_fingerprint: fp,
             rendezvous: self.config.network.rendezvous_server.trim().parse().ok(),
             peer_id: {
@@ -173,6 +178,40 @@ impl RemoteDesktopApp {
             },
             relay: self.config.network.relay_server.trim().parse().ok(),
         }
+    }
+
+    pub fn restart_host(&mut self) {
+        self.save_config();
+        let spec = HostLaunchSpec {
+            preset: self.config.host.clone(),
+            network: self.config.network.clone(),
+        };
+        match self.process_mgr.start_host(&spec) {
+            Ok(()) => self.show_toast("已使用新密码重启被控端…", false),
+            Err(err) => self.show_toast(err.to_string(), true),
+        }
+    }
+
+    pub fn fill_local_self_test(&mut self) {
+        let HostRuntimeState::Listening {
+            cert_fingerprint, ..
+        } = self.process_mgr.host_state_snapshot()
+        else {
+            self.show_toast("请先等待被控端进入运行中状态", true);
+            return;
+        };
+        let token = self
+            .process_mgr
+            .active_host_token()
+            .unwrap_or(&self.config.host.token)
+            .to_owned();
+        self.form.smart_input = format!("127.0.0.1:{}", self.config.host.bind_port);
+        self.form.token = token;
+        self.form.cert_fingerprint = cert_fingerprint;
+        self.form.insecure = false;
+        self.form.audio_enabled = false;
+        self.form.alias_name = "本机自测".to_owned();
+        self.show_toast("已填入本机地址、密码与指纹（已自动关闭音频防回声）", false);
     }
 
     pub fn toggle_host(&mut self) {
@@ -231,6 +270,10 @@ impl RemoteDesktopApp {
 
     pub fn connect_from_form(&mut self) {
         if !self.parse_invite_into_form() {
+            return;
+        }
+        if self.form.token.trim().is_empty() {
+            self.show_toast("请输入访问密码（或先粘贴对方的 rdx:// 邀请码）", true);
             return;
         }
         let fp = self.form.cert_fingerprint.trim().to_owned();
@@ -434,7 +477,10 @@ impl RemoteDesktopApp {
 
 impl eframe::App for RemoteDesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.process_mgr.poll_processes();
+        let failures = self.process_mgr.poll_processes();
+        if let Some(first_err) = failures.into_iter().next() {
+            self.show_toast(first_err, true);
+        }
         let active_work =
             self.process_mgr.is_host_running() || !self.process_mgr.active_clients().is_empty();
         if active_work || self.toast.is_some() {

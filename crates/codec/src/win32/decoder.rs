@@ -9,18 +9,17 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate, IMFDXGIBuffer, IMFMediaType, IMFSample,
     IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_REGISTER_TYPE_INFO, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_REGISTER_TYPE_INFO,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive,
 };
 use windows_core::Interface;
 
 use crate::nalu::align_even_dimension;
 use crate::win32::mf_util::{
     DxgiDeviceManagerGuard, MfSessionGuard, MftOutputBufferGuard, codec_to_mf_guid,
-    enumerate_hardware_mfts, pack_u32_pair, variant_bool,
+    enumerate_decoder_mfts, pack_u32_pair, variant_bool,
 };
 use crate::{CodecError, DecodedFrame, DecoderConfig, EncodedFrame, VideoDecoder};
 
@@ -83,7 +82,7 @@ impl MfVideoDecoder {
             guidMajorType: MFMediaType_Video,
             guidSubtype: in_guid,
         };
-        let activates = enumerate_hardware_mfts(MFT_CATEGORY_VIDEO_DECODER, Some(&in_info), None)?;
+        let activates = enumerate_decoder_mfts(Some(&in_info))?;
         let activate = activates
             .into_iter()
             .next()

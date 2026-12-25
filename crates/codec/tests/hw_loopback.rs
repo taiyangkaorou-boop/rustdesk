@@ -7,7 +7,7 @@ fn mf_hardware_encoder_and_decoder_probe_runs() {
     let encoders = codec::probe_hardware_encoders();
     let decoders = codec::probe_hardware_decoders();
     assert!(
-        !encoders.is_empty() || !decoders.is_empty(),
-        "expected at least one hardware video encoder or decoder"
+        !encoders.is_empty() && !decoders.is_empty(),
+        "expected both hardware encoders and DXVA decoders: encoders={encoders:?}, decoders={decoders:?}"
     );
 }
