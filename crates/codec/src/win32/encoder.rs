@@ -1,6 +1,7 @@
 //! Media Foundation hardware video encoder (HEVC preferred, automatic H.264 fallback).
 
 use std::slice;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use protocol::{VideoCodec, monotonic_now_us};
@@ -11,10 +12,11 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
     CODECAPI_AVEncVideoGradualIntraRefresh, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
     IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput,
-    METransformNeedInput, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_EVENT_TYPE, MF_MT_AVG_BITRATE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_EVENT_FLAG_NO_WAIT, MF_EVENT_TYPE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+    MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
@@ -40,6 +42,7 @@ pub struct MfVideoEncoder {
     // Declared last so `MFShutdown`/`CoUninitialize` runs after all COM interfaces drop.
     _session: MfSessionGuard,
     output_provides_samples: bool,
+    pending_need_input: usize,
     config: EncoderConfig,
     next_frame_id: u32,
     pending_keyframe: bool,
@@ -82,6 +85,7 @@ impl MfVideoEncoder {
                         codec_api: parts.codec_api,
                         event_gen: parts.event_gen,
                         output_provides_samples: parts.output_provides_samples,
+                        pending_need_input: 0,
                         config,
                         next_frame_id: 0,
                         pending_keyframe: true,
@@ -325,6 +329,38 @@ fn try_init_encoder_candidate(
     })
 }
 
+fn poll_next_event(
+    event_gen: &IMFMediaEventGenerator,
+    deadline: Instant,
+) -> Result<Option<MF_EVENT_TYPE>, CodecError> {
+    loop {
+        // SAFETY: Non-blocking event poll on the async MFT's event generator.
+        match unsafe { event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+            Ok(event) => {
+                // SAFETY: Reads the event type tag from the valid event object.
+                let event_type =
+                    unsafe { event.GetType() }.map_err(|err| CodecError::Platform {
+                        code: err.code().0,
+                        context: "IMFMediaEvent::GetType",
+                    })?;
+                return Ok(Some(MF_EVENT_TYPE(event_type as i32)));
+            }
+            Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(err) => {
+                return Err(CodecError::Platform {
+                    code: err.code().0,
+                    context: "encoder GetEvent",
+                });
+            }
+        }
+    }
+}
+
 fn encode_async(
     encoder: &mut MfVideoEncoder,
     event_gen: &IMFMediaEventGenerator,
@@ -332,37 +368,47 @@ fn encode_async(
     capture_ts_us: u64,
 ) -> Result<Option<EncodedFrame>, CodecError> {
     let mut fed_input = false;
-    for _ in 0..8 {
-        // SAFETY: Blocks briefly on the async MFT's next event notification.
-        let event = unsafe {
-            event_gen.GetEvent(
-                windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0),
-            )
-        }
-        .map_err(|err| CodecError::Platform {
-            code: err.code().0,
-            context: "encoder GetEvent",
+    let mut produced: Option<EncodedFrame> = None;
+    if encoder.pending_need_input > 0 {
+        encoder.pending_need_input -= 1;
+        // SAFETY: Honors a previously queued `METransformNeedInput` from the async MFT.
+        unsafe { encoder.transform.ProcessInput(0, sample, 0) }.map_err(|err| {
+            CodecError::Platform {
+                code: err.code().0,
+                context: "async encoder ProcessInput",
+            }
         })?;
-        // SAFETY: Reads the event type tag from the valid event object.
-        let event_type = unsafe { event.GetType() }.map_err(|err| CodecError::Platform {
-            code: err.code().0,
-            context: "IMFMediaEvent::GetType",
-        })?;
-        let kind = MF_EVENT_TYPE(event_type as i32);
-        if kind == METransformNeedInput && !fed_input {
-            // SAFETY: Submits the NV12 DXGI surface sample when the MFT requests input.
-            unsafe { encoder.transform.ProcessInput(0, sample, 0) }.map_err(|err| {
-                CodecError::Platform {
-                    code: err.code().0,
-                    context: "async encoder ProcessInput",
-                }
-            })?;
-            fed_input = true;
+        fed_input = true;
+    }
+    let deadline = Instant::now() + Duration::from_millis(120);
+    for _ in 0..16 {
+        let Some(kind) = poll_next_event(event_gen, deadline)? else {
+            break;
+        };
+        if kind == METransformNeedInput {
+            if !fed_input {
+                // SAFETY: Submits the NV12 DXGI surface sample when the MFT requests input.
+                unsafe { encoder.transform.ProcessInput(0, sample, 0) }.map_err(|err| {
+                    CodecError::Platform {
+                        code: err.code().0,
+                        context: "async encoder ProcessInput",
+                    }
+                })?;
+                fed_input = true;
+            } else {
+                encoder.pending_need_input += 1;
+                break;
+            }
         } else if kind == METransformHaveOutput {
-            return encoder.drain_output(capture_ts_us);
+            if let Some(frame) = encoder.drain_output(capture_ts_us)? {
+                produced = Some(frame);
+            }
+            if fed_input && produced.is_some() {
+                break;
+            }
         }
     }
-    Ok(None)
+    Ok(produced)
 }
 
 fn unlock_async_if_needed(

@@ -241,6 +241,10 @@ pub const fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
 /// Detects the preferred local LAN IPv4 address without sending network traffic.
 #[must_use]
 pub fn detect_local_ipv4() -> Ipv4Addr {
+    #[cfg(target_os = "windows")]
+    if let Some(ip) = crate::win32_net::detect_windows_lan_ipv4() {
+        return ip;
+    }
     for target in [
         "192.168.1.1:80",
         "10.0.0.1:80",

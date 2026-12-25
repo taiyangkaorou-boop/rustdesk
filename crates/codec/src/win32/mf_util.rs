@@ -131,8 +131,8 @@ impl MftOutputBufferGuard {
     pub(crate) fn take_sample(
         &mut self,
     ) -> Option<windows::Win32::Media::MediaFoundation::IMFSample> {
-        // SAFETY: `pSample` is owned by this guard and will be replaced with `None`.
-        unsafe { ManuallyDrop::take(&mut self.inner.pSample) }
+        // Replaces `pSample` with `None` so `Drop` never double-releases the COM sample.
+        self.inner.pSample.take()
     }
 }
 
