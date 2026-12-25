@@ -10,6 +10,7 @@ members = [
     "crates/audio",
     "bins/host",
     "bins/client",
+    "bins/gui",
 ]
 
 [workspace.package]
@@ -41,6 +42,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 ring = "0.17"
 rusty-opus = "1.2.2"
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
+serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
+serde_json = "1.0.157"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
